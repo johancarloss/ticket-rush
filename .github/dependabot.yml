@@ -64,6 +64,24 @@ updates:
     commit-message:
       prefix: "chore(stats)"
 
+  - package-ecosystem: gomod
+    directory: /services/evaluation
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(evaluation)"
+
+  - package-ecosystem: docker
+    directory: /services/evaluation
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(evaluation)"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

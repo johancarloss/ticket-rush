@@ -173,6 +173,32 @@ services:
       timeout: 3s
       retries: 3
 
+  # Test routes of the course's evaluation kit (ADR-011). Only starts with: docker compose --profile evaluation up -d
+  evaluation:
+    profiles: ["evaluation"]
+    build: ./services/evaluation
+    image: ticket-rush/evaluation:dev
+    environment:
+      # Without it the service refuses to start; the kit's adapter sends the same value in X-Chave-Teste
+      EVALUATION_KEY: ${EVALUATION_KEY:-}
+      INVENTORY_URL: http://inventory:8080
+      CHECKOUT_URL: http://checkout:8080
+      PAYMENT_URL: http://payment:8080
+    networks:
+      - edge
+      - data
+    healthcheck:
+      test: ["CMD", "/evaluation", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.evaluation.rule=PathPrefix(`/api/_teste`)
+      - traefik.http.routers.evaluation.entrypoints=web
+      - traefik.http.routers.evaluation.service=evaluation
+      - traefik.http.services.evaluation.loadbalancer.server.port=8080
+
   # Temporary route to exercise the Guard end to end until the real services exist.
   # traefik/whoami echoes back the request it received, including the headers set by the middlewares.
   whoami:
