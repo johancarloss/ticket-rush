@@ -6,3 +6,6 @@ dist/
 # Access and refresh tokens of the load-test accounts (bots/README.md)
 tokens*.json
 sbom-*.cdx.json
+
+# Clone of the evaluation kit and its results (kit-avaliacao/run.sh)
+kit-avaliacao/kit/
