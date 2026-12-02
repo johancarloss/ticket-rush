@@ -1,6 +1,6 @@
 # Keycloak
 
-Servidor de identidade do sistema: login, cadastro, papéis e emissão dos tokens que o Guard confere. O porquê da escolha está no [ADR-007](../adr/0007-KEYCLOAK.md).
+Servidor de identidade do sistema (`quay.io/keycloak/keycloak:26.8.2`): login, cadastro, papéis e emissão dos tokens que o Guard confere. O porquê da escolha está no [ADR-007](../adr/0007-KEYCLOAK.md).
 
 ## Configuração como código
 

@@ -88,7 +88,15 @@ A primeira varredura, feita na VPS em 20/11/2026 com o Trivy 0.76.1, contando s�
 | `jaegertracing/jaeger:2.22.0` | 9 | 0 | musl, zlib, `x/net` |
 | `prom/prometheus:v3.15.1` | 2 | 0 | `x/net` |
 
-Postgres, Redis e Keycloak foram fixados em versões que já estavam defasadas quando o projeto começou. A atualização das três está na issue #75, porque o Keycloak pode mudar de comportamento entre versões e o Postgres precisa continuar lendo o volume de dados atual.
+Postgres, Redis e Keycloak foram fixados em versões que já estavam defasadas quando o projeto começou. A atualização das três (issue #75, em 02/12/2026) foi testada numa cópia isolada subindo as versões antigas, criando dados e trocando para as novas em cima dos mesmos volumes: o Postgres leu o volume, o Redis leu o AOF, o Keycloak migrou o próprio banco da 26.1 para a 26.8 sem erro, e login, Guard, console de administração, contas de carga e client do kit continuaram funcionando.
+
+| Imagem | Antes (altas / críticas) | Depois (altas / críticas) |
+|---|---|---|
+| `postgres:17.4-alpine` → `postgres:17.12-alpine` | 92 / 7 | 39 / 1 |
+| `redis:7.4.2-alpine` → `redis:7.4.12-alpine` | 78 / 6 | 7 / 0 |
+| `quay.io/keycloak/keycloak:26.1.4` → `26.8.2` | 96 / 9 | 4 / 0 |
+
+A crítica que sobra no Postgres não é do banco: é a biblioteca padrão do Go (CVE-2025-68121) dentro do `gosu`, o binário que a imagem oficial usa só ao ligar o container, para trocar de usuário. Ele não é alcançável pela rede e só a imagem oficial pode trocá-lo; o risco fica aceito até a próxima versão da imagem. A linha 26.1 do Keycloak parou na 26.1.5, em abril de 2025, então ficar nela não era opção. O Postgres 17.12 e o Keycloak 26.8.2 tinham menos de duas semanas de publicação: entraram pela exceção das correções de segurança publicadas pelo próprio projeto ([GUARD.md](GUARD.md#dependências-e-supply-chain)), porque a versão anterior de cada um ainda tinha uma crítica.
 
 ## Supply chain no próprio pipeline
 
