@@ -64,6 +64,7 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Guard (2 réplicas) | [GUARD.md](GUARD.md) |
 | whoami (temporário) | [TRAEFIK.md](TRAEFIK.md#rotas-atuais) |
 | Prometheus, Jaeger e Grafana | [OBSERVABILIDADE.md](OBSERVABILIDADE.md) |
+| Segundo slot das Estatísticas (só durante um deploy, perfil `deploy`) | [DEPLOY.md](DEPLOY.md) |
 | Evaluation (só com `--profile evaluation`) | [kit-avaliacao/README.md](../../kit-avaliacao/README.md#rotas-de-teste) |
 | Notificação | [NOTIFICACAO.md](../services/NOTIFICACAO.md) |
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |

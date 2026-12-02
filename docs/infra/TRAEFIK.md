@@ -71,6 +71,10 @@ Verificado em 02/12/2026, numa cópia isolada com o limite em 5 e a rota de test
 | Requisição depois do pico | `200` |
 | Decisões do Guard | Só as requisições que passaram pelo limite chegaram a ele (11 de 39 no teste inteiro) |
 
+## Deploy sem queda
+
+Durante um deploy, o script [`scripts/deploy.sh`](../../scripts/deploy.sh) escreve `infra/traefik/deploy-<serviço>.yml` (fora do Git) com um router de prioridade maior que divide o tráfego por peso entre a versão atual e a nova. Detalhes em [DEPLOY.md](DEPLOY.md) e no [ADR-009](../adr/0009-DEPLOY-BLUE-GREEN-CANARY.md).
+
 ## Redes
 
 O Traefik está nas redes `edge` e `observability` (esta para o Prometheus coletar as métricas dele e para ele mandar os traces ao Jaeger). Bancos e Redis estão só na rede `data`. Assim, mesmo com uma rota configurada errada, o Traefik não consegue alcançar o Postgres nem o Redis. O Keycloak está em `edge` e `data`, porque recebe tráfego do Traefik e usa o Postgres.
