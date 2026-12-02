@@ -65,6 +65,8 @@ flowchart TB
 
 Fora do diagrama, para não poluir: todos os containers exportam métricas para o **Prometheus** e traces para o **Jaeger**, e os painéis ficam no **Grafana**. Os **bots** de carga também não aparecem, porque do ponto de vista do sistema eles são os atores Comprador e Cambista, rodando de outra máquina.
 
+Também fora do diagrama: o serviço **Evaluation**, que só sobe no modo de avaliação e traduz as rotas de teste do kit do professor para as rotas internas dos serviços ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)); e o segundo slot de cada serviço durante um deploy (`<serviço>-green`, [ADR-009](../adr/0009-DEPLOY-BLUE-GREEN-CANARY.md)). Na entrada, antes do Guard, o Traefik limita quantas compras estão em andamento ao mesmo tempo (controle de admissão, [TRAEFIK.md](../infra/TRAEFIK.md)).
+
 ## Containers e donos
 
 | Container | Linguagem | Dado que possui | Responsável |
@@ -77,6 +79,8 @@ Fora do diagrama, para não poluir: todos os containers exportam métricas para 
 | Pagamento (externo) | Go | transações simuladas | Diego |
 | Notificação | Go | schema `notification`: pedidos já notificados | Diego |
 | Estatísticas | Go | schema `stats`: contadores de vendas | Diego |
+| Evaluation (só no modo de avaliação) | Go | nenhum (traduz as rotas do kit) | Johan |
+| Observabilidade | Prometheus, Jaeger e Grafana (prontos) | métricas e traces | Johan |
 
 ## Decisões deste nível
 
