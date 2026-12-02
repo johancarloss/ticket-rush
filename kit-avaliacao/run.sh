@@ -58,7 +58,14 @@ restore() {
 trap restore EXIT
 
 echo "== turning the evaluation profile on"
-EVALUATION_MODE=true GUARD_RATE_LIMIT_PER_SECOND=1000000 compose --profile evaluation up -d --build >/dev/null
+EVALUATION_MODE=true GUARD_RATE_LIMIT_PER_SECOND=1000000 compose --profile evaluation up -d --build --wait --wait-timeout 180 >/dev/null
+
+# Traefik only routes to a container once its healthcheck passes; until then /api/_teste answers 404.
+# 403 (no key) means the route is there and the evaluation service is answering.
+for _ in $(seq 1 60); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${TRAEFIK_HTTP_PORT:-8180}/api/_teste/vendas")" = "403" ] && break
+  sleep 1
+done
 
 token="$("$HERE/token.sh")"
 python3 - "$HERE/grupo_09.json" "$KIT/adaptadores/grupo_09.json" "$token" "$EVALUATION_KEY" <<'PY'
