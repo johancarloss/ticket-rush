@@ -1,6 +1,6 @@
 # PostgreSQL
 
-Uma instância de PostgreSQL 17 guarda os dados de todos os serviços e do Keycloak, com isolamento por schema e por usuário. A decisão e os trade-offs estão no [ADR-005](../adr/0005-SCHEMA-POR-SERVICO.md).
+Uma instância de PostgreSQL 17 (`postgres:17.12-alpine`) guarda os dados de todos os serviços e do Keycloak, com isolamento por schema e por usuário. A decisão e os trade-offs estão no [ADR-005](../adr/0005-SCHEMA-POR-SERVICO.md).
 
 ## Organização
 

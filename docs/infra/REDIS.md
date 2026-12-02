@@ -1,6 +1,6 @@
 # Redis
 
-Um Redis 7.4 com três papéis: cache do mapa de assentos ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)), contadores do Guard ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)) e streams de eventos ([ADR-006](../adr/0006-REDIS-STREAMS.md)).
+Um Redis 7.4 (`redis:7.4.12-alpine`) com três papéis: cache do mapa de assentos ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)), contadores do Guard ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)) e streams de eventos ([ADR-006](../adr/0006-REDIS-STREAMS.md)).
 
 ## Papéis e chaves
 
