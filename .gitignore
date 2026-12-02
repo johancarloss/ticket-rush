@@ -9,3 +9,6 @@ sbom-*.cdx.json
 
 # Clone of the evaluation kit and its results (kit-avaliacao/run.sh)
 kit-avaliacao/kit/
+
+# Deploy state written by scripts/deploy.sh (ADR-009)
+infra/traefik/deploy-*.yml

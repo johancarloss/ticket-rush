@@ -242,6 +242,33 @@ services:
       - traefik.http.routers.stats.service=stats
       - traefik.http.services.stats.loadbalancer.server.port=8080
 
+  # Second slot of the Statistics service, started only during a deploy (scripts/deploy.sh, ADR-009). It answers on the
+  # same route once the deploy file shifts traffic to it; without that file every request keeps going to "stats".
+  stats-green:
+    profiles: ["deploy"]
+    build: ./services/stats
+    image: ${STATS_GREEN_IMAGE:-ticket-rush/stats:green}
+    environment:
+      DATABASE_URL: postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_ADDR: redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/stats", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.stats-green.loadbalancer.server.port=8080
+
   # Observability (ADR-010). The three panels are published only on 127.0.0.1, like the Traefik dashboard.
   prometheus:
     image: prom/prometheus:v3.15.1
