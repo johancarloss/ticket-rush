@@ -36,7 +36,7 @@ As rotas dos serviços (`/api/...`) entram com cada serviço. A rota `/api/whoam
 
 ## Middlewares
 
-Além das labels dos containers, o Traefik lê um arquivo fixo, [`infra/traefik/dynamic.yml`](../../infra/traefik/dynamic.yml) (opção `--providers.file.filename`). Nele ficam os middlewares que não pertencem a um container específico:
+Além das labels dos containers, o Traefik lê um arquivo fixo, [`infra/traefik/dynamic.yml`](../../infra/traefik/dynamic.yml) (a pasta `infra/traefik/` é montada no container e lida com `--providers.file.directory`, com `watch` ligado). Nele ficam os middlewares que não pertencem a um container específico:
 
 | Middleware | O que faz |
 |---|---|
@@ -47,6 +47,8 @@ Além das labels dos containers, o Traefik lê um arquivo fixo, [`infra/traefik/
 | `deny-all` | `ipAllowList` que só aceita o `127.0.0.1` do próprio Traefik. Nenhuma requisição vinda de fora tem essa origem, então todas recebem 403 |
 
 Detalhes do fluxo em [GUARD.md](GUARD.md).
+
+Mudanças nesse arquivo valem sem reiniciar o Traefik. A pasta é montada, e não o arquivo, de propósito: o `git pull` troca o arquivo por um novo, e uma montagem do arquivo sozinho continuaria apontando para o antigo. Foi o que aconteceu com o controle de admissão em 02/12/2026: o arquivo novo estava no disco e o Traefik seguia com a corrente antiga até ser reiniciado.
 
 ## Controle de admissão
 
