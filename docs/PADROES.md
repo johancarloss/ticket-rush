@@ -17,7 +17,7 @@ Padrões da seção 5 do enunciado aplicados no Ticket Rush, com o problema que 
 | Segurança | API Gateway | Ponto único de entrada que autentica e limita antes de chegar nos serviços | [ADR-002](adr/0002-TRAEFIK-GUARD.md) |
 | Segurança | OAuth 2.0, OpenID Connect e JWT | Saber quem é o comprador sem que todo serviço possa criar tokens | [ADR-007](adr/0007-KEYCLOAK.md) |
 | Segurança | DevSecOps | Vulnerabilidades no código, nas dependências e nas imagens só aparecem depois do deploy; cada PR passa por CodeQL, `govulncheck`/`npm audit`, Trivy na imagem e gera o SBOM | [CI.md](infra/CI.md#devsecops) |
-| Deployment | Blue-Green e Canary | Publicar versões novas durante a venda sem derrubar o sistema, usando a divisão de tráfego por peso do Traefik | [ADR-002](adr/0002-TRAEFIK-GUARD.md) (detalhes no setup do Projeto 02/03) |
+| Deployment | Blue-Green e Canary | Publicar versões novas durante a venda sem derrubar o sistema e testando a versão nova com uma parte do tráfego primeiro; dois slots por serviço e divisão por peso no Traefik | [ADR-009](adr/0009-DEPLOY-BLUE-GREEN-CANARY.md), [DEPLOY.md](infra/DEPLOY.md) |
 
 ## Previstos, ainda sem ADR
 
