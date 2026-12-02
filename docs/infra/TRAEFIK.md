@@ -42,10 +42,32 @@ Além das labels dos containers, o Traefik lê um arquivo fixo, [`infra/traefik/
 |---|---|
 | `strip-identity` | Apaga os cabeçalhos `X-User-Id` e `X-User-Roles` que vierem do cliente |
 | `guard-auth` | `forwardAuth`: pergunta ao Guard se a requisição pode passar e repassa o `X-User-Id` e o `X-User-Roles` que ele devolver |
-| `buyer-auth` | Corrente com os dois acima, nessa ordem. É o que as rotas de compra usam |
+| `purchase-admission` | Controle de admissão: no máximo 200 requisições de compra em andamento ao mesmo tempo, no sistema inteiro; acima disso, `429` na hora ([abaixo](#controle-de-admissão)) |
+| `buyer-auth` | Corrente com `purchase-admission`, `strip-identity` e `guard-auth`, nessa ordem. É o que as rotas de compra usam |
 | `deny-all` | `ipAllowList` que só aceita o `127.0.0.1` do próprio Traefik. Nenhuma requisição vinda de fora tem essa origem, então todas recebem 403 |
 
 Detalhes do fluxo em [GUARD.md](GUARD.md).
+
+## Controle de admissão
+
+Na abertura de uma venda, a demanda pode passar do que o sistema atende. Sem limite, as requisições se acumulam: cada uma espera mais, as conexões com o banco se esgotam e o comprador recebe timeout ou 5xx depois de esperar muito. Com o limite, o excesso recebe `429 Too Many Requests` na hora, e quem entrou é atendido no tempo normal. O kit de avaliação da disciplina conta exatamente isso no cenário `pico`: recusa controlada (`429`/`503`) é aceitável, erro e timeout não são ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)).
+
+| Escolha | Por quê |
+|---|---|
+| `inFlightReq` (requisições em andamento) em vez de requisições por segundo | Mede a ocupação real: uma rota lenta ocupa vaga por mais tempo e reduz a vazão sozinha, sem precisar adivinhar quantas por segundo o sistema aguenta |
+| Agrupado pelo cabeçalho `Host` | O padrão do Traefik é um limite por IP de cliente; um teste de carga ou uma multidão atrás de um NAT vem de poucos IPs, e cada um teria o próprio limite. Pelo `Host`, todas as compras dividem a mesma cota |
+| Antes do Guard na corrente | Uma requisição recusada não custa a validação do token |
+| Junto do rate limit do Guard | São duas proteções diferentes: o Guard limita cada conta (o cambista), e este limite protege o sistema inteiro da soma de todas as contas |
+
+O valor (200) é o ponto de partida; ele é calibrado rodando o kit nos perfis `leve` e `padrao` (#84). As recusas aparecem no painel Entrada do Grafana como código `429` por rota.
+
+Verificado em 02/12/2026, numa cópia isolada com o limite em 5 e a rota de teste respondendo em 2 s:
+
+| Situação | Resultado |
+|---|---|
+| 30 requisições simultâneas | 5 atendidas (2,06 s, o tempo da rota) e 25 recusadas com `429` em no máximo 29 ms |
+| Requisição depois do pico | `200` |
+| Decisões do Guard | Só as requisições que passaram pelo limite chegaram a ele (11 de 39 no teste inteiro) |
 
 ## Redes
 
