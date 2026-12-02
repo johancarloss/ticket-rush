@@ -11,4 +11,21 @@ O professor avalia e compara os cinco projetos de ingressos da turma com o [kit 
 | Chave das rotas de teste | `{{CHAVE_DE_TESTE}}`, preenchida a partir do `.env` |
 | Serviço derrubado no teste de caos | `checkout` |
 
-O script que prepara o ambiente (perfil de teste, conta de serviço, token) e roda o kit entra com o serviço de teste. Os resultados de cada rodada ficam no [plano de testes](../docs/TESTES.md#kit-de-avaliação-da-disciplina).
+## Rotas de teste
+
+As rotas `/_teste/reset`, `/_teste/carga` e `/_teste/vendas` do kit são atendidas pelo serviço [`services/evaluation`](../services/evaluation/), que não guarda dado nenhum: ele chama rotas internas do Inventário, do Checkout e do Pagamento. O contrato das duas pontas, com a tradução dos estados para o vocabulário do kit, está em [`docs/contracts/EVALUATION.md`](../docs/contracts/EVALUATION.md).
+
+```bash
+# no .env: EVALUATION_KEY=<valor>, e EVALUATION_MODE=true nos serviços de negócio
+docker compose --profile evaluation up -d
+```
+
+| Situação | Resposta |
+|---|---|
+| Sem o perfil `evaluation` | `404`: o serviço não sobe e não há rota no Traefik |
+| Sem `X-Chave-Teste` ou com outro valor | `403` |
+| Um dos serviços de negócio fora do ar | `502`, com o nome do serviço na mensagem |
+
+O `carga.json` real do kit (4,4 MB) é convertido para a carga do Inventário com os números do README do kit: 4 locais, 13 setores, 21.450 assentos, 5 eventos e reserva de 20 s. Isso é conferido por um teste que lê o arquivo do kit quando ele está disponível (`KIT_CARGA=<caminho> go test ./...`).
+
+O script que prepara o ambiente (conta de serviço, token) e roda o kit é a issue #84. Os resultados de cada rodada ficam no [plano de testes](../docs/TESTES.md#kit-de-avaliação-da-disciplina).

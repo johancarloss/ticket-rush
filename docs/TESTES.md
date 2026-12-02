@@ -139,3 +139,4 @@ Resultado que não passou fica registrado também. Ele conta como lição aprend
 | 19/11/2026 | Custo do Guard (ADR-002) | Medido | Decisão do Guard em 0,7 ms dentro de 1,3 ms de autenticação no Traefik; p95 de 0,5 ms ([OBSERVABILIDADE.md](infra/OBSERVABILIDADE.md#primeiro-resultado-19112026)) |
 | 19/11/2026 | Preparação da carga | Pronto | 2.005 contas de carga criadas e logadas na VPS ([bots/README.md](../bots/README.md#resultados-na-vps-19112026)) |
 | 02/12/2026 | Controle de admissão (prévia do pico do kit) | Passou | Limite de teste em 5 e rota de 2 s: 30 requisições simultâneas, 5 atendidas e 25 recusadas com `429` em até 29 ms, sem chegar ao Guard ([TRAEFIK.md](infra/TRAEFIK.md#controle-de-admissão)) |
+| 02/12/2026 | S7 para as rotas de teste do kit | Passou | Sem o perfil `evaluation`, `/api/_teste/reset` responde `404`; com o perfil e sem a chave, `403` ([kit-avaliacao/README.md](../kit-avaliacao/README.md#rotas-de-teste)) |
