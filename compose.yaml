@@ -13,7 +13,9 @@ services:
       - --api.dashboard=true
       - --api.insecure=true
       - --ping=true
-      - --providers.file.filename=/etc/traefik/dynamic.yml
+      # The folder is mounted, not the file: a git pull replaces the file, and a file mount keeps the old one
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
       # Metrics on a separate entrypoint that is not published, so only Prometheus reaches them
       - --entrypoints.metrics.address=:8082
       - --metrics.prometheus=true
@@ -28,7 +30,7 @@ services:
       - "127.0.0.1:${KEYCLOAK_ADMIN_PORT:-8185}:8085"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./infra/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./infra/traefik:/etc/traefik/dynamic:ro
     networks:
       - edge
       - observability
