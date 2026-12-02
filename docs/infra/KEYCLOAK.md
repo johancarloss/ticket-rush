@@ -25,6 +25,8 @@ A importação usa a estratégia "ignorar se já existe": se o realm `ticket-rus
 | `buyer2` | `buyer` |
 | `organizer1` | `organizer` |
 
+O kit de avaliação da disciplina usa o client `evaluation-kit`, uma conta de serviço com o papel `buyer` e tokens de 60 minutos, criada por [`kit-avaliacao/token.sh`](../../kit-avaliacao/token.sh) e não pelo arquivo do realm ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)).
+
 Para os testes de carga existem também as contas `loadbuyer0001` a `loadbuyer2000` e `loadscalper01` a `loadscalper05`, criadas e apagadas pela ferramenta em [`bots/`](../../bots/README.md#contas-de-carga-testusers) e não pelo arquivo do realm.
 
 A senha dos três vem da variável `KC_TEST_USERS_PASSWORD` do `.env`. O arquivo do realm só tem o marcador `${KC_TEST_USERS_PASSWORD}`, que o Keycloak substitui na importação, então nenhuma senha fica no repositório. Esses usuários existem para desenvolvimento e testes; uma instalação pública não deve importá-los.

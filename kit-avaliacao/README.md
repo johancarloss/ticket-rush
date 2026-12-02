@@ -28,4 +28,32 @@ docker compose --profile evaluation up -d
 
 O `carga.json` real do kit (4,4 MB) é convertido para a carga do Inventário com os números do README do kit: 4 locais, 13 setores, 21.450 assentos, 5 eventos e reserva de 20 s. Isso é conferido por um teste que lê o arquivo do kit quando ele está disponível (`KIT_CARGA=<caminho> go test ./...`).
 
-O script que prepara o ambiente (conta de serviço, token) e roda o kit é a issue #84. Os resultados de cada rodada ficam no [plano de testes](../docs/TESTES.md#kit-de-avaliação-da-disciplina).
+## Como rodar
+
+```bash
+./kit-avaliacao/run.sh --referencia leve corrida   # o kit contra o servidor de referência do professor (confere o ambiente)
+./kit-avaliacao/run.sh leve                         # os seis cenários contra o Ticket Rush, perfil leve
+./kit-avaliacao/run.sh padrao corrida idempotencia  # só alguns cenários
+```
+
+Rodar da pasta principal do repositório, onde está o `.env`. Precisa de Docker, Python 3 e curl; o k6 roda em container ([`k6-docker.sh`](k6-docker.sh), `grafana/k6:1.8.2` fixado por digest), então não precisa ser instalado.
+
+O que o [`run.sh`](run.sh) faz contra o Ticket Rush:
+
+1. Baixa o kit no commit fixado, em `kit-avaliacao/kit/` (fora do Git).
+2. Liga o modo de avaliação: `EVALUATION_MODE=true`, o serviço `evaluation` e o limite por conta do Guard alto, porque todas as compras do kit usam a mesma conta de serviço (ADR-011, seção 1).
+3. Cria ou atualiza o client `evaluation-kit` no Keycloak e pega um token de 1 hora ([`token.sh`](token.sh)).
+4. Preenche o adaptador com o token e a chave de teste e roda o `executar.sh` do kit.
+5. Desliga o modo de avaliação no fim, mesmo se algo falhar no meio: o Guard volta ao limite do `.env` e o serviço `evaluation` para.
+
+Os resultados ficam em `kit-avaliacao/kit/resultados/` (um `verificacao.json` por cenário e o `comparativo.csv`), e os números entram no [plano de testes](../docs/TESTES.md#resultados).
+
+| Variável do `.env` | Para quê |
+|---|---|
+| `EVALUATION_KEY` | Valor do `X-Chave-Teste` das rotas `/_teste` |
+| `EVALUATION_KIT_CLIENT_SECRET` | Segredo do client `evaluation-kit` do Keycloak |
+| `KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD` | Criar o client pela API de administração (porta local 8185) |
+
+### Conta de serviço do kit
+
+O client `evaluation-kit` usa o fluxo *client credentials*: o token é da própria conta de serviço, com o papel `buyer`, a audiência `ticket-rush-api` e 60 minutos de validade, o tempo de uma rodada inteira (os tokens dos usuários continuam com 5 minutos). Ele é criado pelo script, e não pelo arquivo do realm, para não existir numa instalação normal. Rodar o script de novo atualiza o client em vez de duplicar. Os resultados de cada rodada ficam no [plano de testes](../docs/TESTES.md#kit-de-avaliação-da-disciplina).
