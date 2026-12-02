@@ -15,6 +15,16 @@ http:
           - X-User-Id
           - X-User-Roles
 
+    # Admission control (issue #85): at most this many purchase requests in flight at once, for the whole system.
+    # Above it the request gets 429 right away, instead of waiting in a queue until it times out. Grouping by the
+    # Host header makes the limit global: the default would be one limit per client IP, and a load test or a crowd
+    # behind one NAT comes from few IPs. The value is calibrated with the evaluation kit (docs/infra/TRAEFIK.md).
+    purchase-admission:
+      inFlightReq:
+        amount: 200
+        sourceCriterion:
+          requestHost: true
+
     # Answers 403 to every client. Requests reaching Traefik never come from its own loopback, so nothing passes;
     # used on the public entrypoint for paths that only the machine itself may open (issue #3).
     deny-all:
@@ -25,5 +35,6 @@ http:
     buyer-auth:
       chain:
         middlewares:
+          - purchase-admission
           - strip-identity
           - guard-auth
