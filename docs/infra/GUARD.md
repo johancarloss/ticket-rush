@@ -107,6 +107,10 @@ Numa cópia isolada do sistema, em 19/11/2026, com limite 10:
 | Outra conta no mesmo instante | 3 de 3 liberadas; o contador de uma conta não afeta a outra |
 | Redis parado | 5 de 5 liberadas, cada uma cerca de 60 ms mais lenta (o tempo-limite), e `guard_rate_limit_errors_total` em 5 |
 
+### Com carga (02/12/2026)
+
+Os testes S5, R8, R9 e R10 do plano de testes, com centenas de requisições por segundo e réplicas derrubadas no meio, estão nos [resultados do plano de testes](../TESTES.md#resultados) e em [`bots/k6`](../../bots/k6/README.md). Resumo: 99,8% do excesso dos cambistas recusado com 0% de erro para os fãs; uma réplica fora sem nenhum erro; as duas fora bloqueiam a compra; Keycloak fora não afeta quem já tem token; a decisão custa 1 ms no p95.
+
 ## Resultados verificados (v0.3)
 
 Com o Keycloak real e a rota de teste `/api/whoami`:

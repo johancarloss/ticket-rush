@@ -12,3 +12,6 @@ kit-avaliacao/kit/
 
 # Deploy state written by scripts/deploy.sh (ADR-009)
 infra/traefik/deploy-*.yml
+
+# Raw output of the entry load tests (bots/k6/README.md); the summaries go to docs/TESTES.md
+bots/k6/resultados/
