@@ -7,6 +7,15 @@ import collections
 import re
 
 
+# Same split as the course's evaluation kit (ADR-011): the system refusing on purpose is acceptable, anything else
+# in the 5xx range or a request without an answer is a failure.
+CONTROLLED_REFUSAL = {429, 503}
+
+
+def is_error(status: int) -> bool:
+    return status == 0 or (status >= 500 and status not in CONTROLLED_REFUSAL)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("log")
@@ -31,9 +40,13 @@ def main():
         print(f"== {title}")
         for kind, c in sorted(by.items()):
             total = sum(c.values())
-            errors = sum(n for s, n in c.items() if s == 0 or s >= 500)
+            refused = sum(n for s, n in c.items() if s in CONTROLLED_REFUSAL)
+            errors = sum(n for s, n in c.items() if is_error(s))
             codes = ", ".join(f"{s}: {n}" for s, n in sorted(c.items()))
-            print(f"  {kind}: {total} requisições ({codes}); erro (5xx ou sem resposta) {100 * errors / total:.2f}%")
+            print(
+                f"  {kind}: {total} requisições ({codes}); recusa controlada (429/503) {100 * refused / total:.2f}%; "
+                f"erro (outro 5xx ou sem resposta) {100 * errors / total:.2f}%"
+            )
         print(f"  identidade forjada que passou: {forged}")
 
     summary(f"teste inteiro ({(max(r[0] for r in rows) - start) / 1000:.0f} s)", rows)

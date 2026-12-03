@@ -10,6 +10,10 @@ services:
       - --entrypoints.web.address=:80
       # Keycloak admin console, published only on 127.0.0.1 (issue #3)
       - --entrypoints.admin.address=:8085
+      # Internal hop of forwardAuth to the Guard pool, only on the container's loopback (ADR-012). The X-Forwarded-*
+      # headers that forwardAuth sets come from Traefik itself, so they are trusted here
+      - --entrypoints.guard.address=127.0.0.1:8090
+      - --entrypoints.guard.forwardedheaders.trustedips=127.0.0.1/32
       - --api.dashboard=true
       - --api.insecure=true
       - --ping=true
