@@ -10,7 +10,8 @@ Código em [`services/guard/`](../../services/guard/), escrito em Go.
 Comprador ──► Traefik ── rota com o middleware buyer-auth
                  │
                  │ 1. strip-identity: apaga X-User-Id e X-User-Roles que o comprador tenha mandado
-                 │ 2. guard-auth: pergunta ao Guard (GET http://guard:8080/verify, com os cabeçalhos originais)
+                 │ 2. guard-auth: pergunta ao Guard (GET /verify, com os cabeçalhos originais), passando pela
+                 │    porta interna do Traefik, que só manda para uma réplica saudável; sem nenhuma, 503 (ADR-012)
                  ▼
                Guard ── confere o token com as chaves públicas do Keycloak (guardadas em memória)
                  │
@@ -124,7 +125,7 @@ Com o Keycloak real e a rota de teste `/api/whoami`:
 | Token válido do realm `master` | 401 (`unknown_key`) |
 | Duas réplicas no ar | As chamadas se dividem entre as duas |
 | Uma réplica derrubada | 10 de 10 requisições com 200 |
-| As duas derrubadas | 500, compra bloqueada (fail-closed); o Keycloak continua respondendo |
+| As duas derrubadas | 500, compra bloqueada (fail-closed); o Keycloak continua respondendo. Desde 03/12/2026 a resposta é 503 ([ADR-012](../adr/0012-GUARD-INDISPONIVEL-503.md)) |
 
 ## Testes
 

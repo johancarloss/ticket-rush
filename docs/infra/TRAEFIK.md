@@ -41,7 +41,7 @@ Além das labels dos containers, o Traefik lê um arquivo fixo, [`infra/traefik/
 | Middleware | O que faz |
 |---|---|
 | `strip-identity` | Apaga os cabeçalhos `X-User-Id` e `X-User-Roles` que vierem do cliente |
-| `guard-auth` | `forwardAuth`: pergunta ao Guard se a requisição pode passar e repassa o `X-User-Id` e o `X-User-Roles` que ele devolver |
+| `guard-auth` | `forwardAuth`: pergunta ao Guard se a requisição pode passar e repassa o `X-User-Id` e o `X-User-Roles` que ele devolver. A pergunta vai para a porta interna `127.0.0.1:8090` (entrypoint `guard`), onde a rota `guard-pool` só usa réplicas que respondem ao `/health`; sem nenhuma, `503` ([ADR-012](../adr/0012-GUARD-INDISPONIVEL-503.md)) |
 | `purchase-admission` | Controle de admissão: no máximo 200 requisições de compra em andamento ao mesmo tempo, no sistema inteiro; acima disso, `429` na hora ([abaixo](#controle-de-admissão)) |
 | `buyer-auth` | Corrente com `purchase-admission`, `strip-identity` e `guard-auth`, nessa ordem. É o que as rotas de compra usam |
 | `deny-all` | `ipAllowList` que só aceita o `127.0.0.1` do próprio Traefik. Nenhuma requisição vinda de fora tem essa origem, então todas recebem 403 |

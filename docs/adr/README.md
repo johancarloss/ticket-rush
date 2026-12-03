@@ -14,5 +14,6 @@ Cada arquivo registra uma decisão de arquitetura: o contexto, o que foi decidid
 | [009](0009-DEPLOY-BLUE-GREEN-CANARY.md) | Deploy Blue-Green e Canary pelos pesos do Traefik | aceita |
 | [010](0010-OBSERVABILIDADE.md) | Observabilidade com Prometheus, Jaeger e Grafana, instrumentados por OpenTelemetry | aceita |
 | [011](0011-KIT-DE-AVALIACAO.md) | Compatibilidade com o kit de avaliação da disciplina | aceita |
+| [012](0012-GUARD-INDISPONIVEL-503.md) | Guard fora do ar responde 503, e não 500 | aceita |
 
 O número 008 (Circuit Breaker, issue #38) está reservado para a decisão que entra com essa issue.
