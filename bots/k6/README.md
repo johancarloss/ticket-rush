@@ -5,7 +5,7 @@ Cenários R8, R9, R10 e S5 do [plano de testes](../../docs/TESTES.md#resiliênci
 | Arquivo | O que faz |
 |---|---|
 | [`entrada.js`](entrada.js) | Script do k6. Fãs: muitas contas, cada uma bem abaixo do limite por conta. Cambistas: poucas contas, cada uma muito acima. Toda requisição leva um `X-User-Id: 999` forjado, e o script confere que ele nunca chega ao serviço |
-| [`analisar.py`](analisar.py) | Resume o log do k6 por tipo e código, no teste inteiro e em janelas de tempo (por exemplo, enquanto uma réplica estava fora) |
+| [`analisar.py`](analisar.py) | Resume o log do k6 por tipo e código, no teste inteiro e em janelas de tempo (por exemplo, enquanto uma réplica estava fora). Separa como o kit de avaliação: `429` e `503` são recusa controlada; outro 5xx ou nenhuma resposta é erro |
 
 ## Como rodar
 
