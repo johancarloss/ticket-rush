@@ -35,3 +35,10 @@ scrape_configs:
         type: A
         port: 8080
         refresh_interval: 10s
+
+  - job_name: payment
+    dns_sd_configs:
+      - names: ["payment"]
+        type: A
+        port: 8080
+        refresh_interval: 10s

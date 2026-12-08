@@ -52,6 +52,7 @@ services:
       POSTGRES_DB: ticketrush
       INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
       CHECKOUT_DB_PASSWORD: ${CHECKOUT_DB_PASSWORD}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD}
       NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
       STATS_DB_PASSWORD: ${STATS_DB_PASSWORD}
       KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
@@ -173,6 +174,24 @@ services:
       - observability
     healthcheck:
       test: ["CMD", "/notification", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  payment:
+    build: ./services/payment
+    image: ticket-rush/payment:dev
+    environment:
+      DATABASE_URL: postgres://payment_svc:${PAYMENT_DB_PASSWORD}@postgres:5432/ticketrush
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/payment", "-healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3

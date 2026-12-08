@@ -44,6 +44,15 @@ jobs:
       path: services/notification
       image: notification
 
+  payment:
+    name: Payment (Go)
+    needs: changes
+    if: contains(needs.changes.outputs.services, ' payment ')
+    uses: ./.github/workflows/go-service.yml
+    with:
+      path: services/payment
+      image: payment
+
   evaluation:
     name: Evaluation (Go)
     needs: changes

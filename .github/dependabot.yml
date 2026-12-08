@@ -38,6 +38,24 @@ updates:
       prefix: "chore(notification)"
 
   - package-ecosystem: gomod
+    directory: /services/payment
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(payment)"
+
+  - package-ecosystem: docker
+    directory: /services/payment
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(payment)"
+
+  - package-ecosystem: gomod
     directory: /bots
     schedule:
       interval: weekly
