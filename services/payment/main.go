@@ -27,6 +27,13 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
+	shutdownTracing, err := setupTracing(context.Background())
+	if err != nil {
+		logger.Error("tracing setup failed", "error", err)
+		os.Exit(1)
+	}
+	telemetry := newMetrics()
+
 	simCfg, err := loadSimulationConfigFromEnv(os.Getenv)
 	if err != nil {
 		logger.Error("invalid simulation configuration", "error", err)
@@ -52,7 +59,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newMux(newMetrics(), newAPI(st, logger, newSimulator(simCfg)), evaluationMode),
+		Handler:           traced(newMux(telemetry, newAPI(st, logger, newSimulator(simCfg), telemetry), evaluationMode)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -74,6 +81,9 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown failed", "error", err)
 	}
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Error("tracing shutdown failed", "error", err)
+	}
 	logger.Info("payment stopped")
 }
 
@@ -82,15 +92,15 @@ func newMux(m *metrics, a *api, evaluationMode bool) *http.ServeMux {
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.Handle("GET /metrics", m.handler())
 	if a != nil {
-		mux.HandleFunc("POST /charges", a.handleCreateCharge)
-		mux.HandleFunc("GET /charges", a.handleListCharges)
-		mux.HandleFunc("GET /charges/{charge_id}", a.handleGetCharge)
-		mux.HandleFunc("POST /refunds", a.handleCreateRefund)
-		mux.HandleFunc("GET /internal/simulation", a.handleGetSimulation)
-		mux.HandleFunc("PUT /internal/simulation", a.handleUpdateSimulation)
+		mux.HandleFunc("POST /charges", m.observeHTTP("/charges", a.handleCreateCharge))
+		mux.HandleFunc("GET /charges", m.observeHTTP("/charges", a.handleListCharges))
+		mux.HandleFunc("GET /charges/{charge_id}", m.observeHTTP("/charges/{charge_id}", a.handleGetCharge))
+		mux.HandleFunc("POST /refunds", m.observeHTTP("/refunds", a.handleCreateRefund))
+		mux.HandleFunc("GET /internal/simulation", m.observeHTTP("/internal/simulation", a.handleGetSimulation))
+		mux.HandleFunc("PUT /internal/simulation", m.observeHTTP("/internal/simulation", a.handleUpdateSimulation))
 		if evaluationMode {
-			mux.HandleFunc("POST /internal/evaluation/reset", a.handleEvaluationReset)
-			mux.HandleFunc("GET /internal/evaluation/charges", a.handleEvaluationListCharges)
+			mux.HandleFunc("POST /internal/evaluation/reset", m.observeHTTP("/internal/evaluation/reset", a.handleEvaluationReset))
+			mux.HandleFunc("GET /internal/evaluation/charges", m.observeHTTP("/internal/evaluation/charges", a.handleEvaluationListCharges))
 		}
 	}
 	return mux

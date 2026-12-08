@@ -10,8 +10,8 @@ Código em [`services/payment/`](../../services/payment/), escrito em Go. Contra
 |---|---|
 | Esqueleto | Sobe no Compose, responde `GET /health` e `GET /metrics`, e tem usuário `payment_svc` e schema `payment` no PostgreSQL |
 | [#29](https://github.com/johancarloss/ticket-rush/issues/29) | Rotas de cobrança e estorno (`/charges`, `/refunds`) com persistência no schema `payment`, idempotência por `Idempotency-Key` e campo `simulation` por requisição |
-| **[#30](https://github.com/johancarloss/ticket-rush/issues/30) (atual)** | Simulação global de falhas, latência e erro após cobrança (`/internal/simulation`) e rotas internas do kit de avaliação (`EVALUATION_MODE=true`) |
-| [#43](https://github.com/johancarloss/ticket-rush/issues/43) | Métricas de negócio e traces distribuídos |
+| [#30](https://github.com/johancarloss/ticket-rush/issues/30) | Simulação global de falhas, latência e erro após cobrança (`/internal/simulation`) e rotas internas do kit de avaliação (`EVALUATION_MODE=true`) |
+| **[#43](https://github.com/johancarloss/ticket-rush/issues/43) (atual)** | Métricas de negócio e HTTP no Prometheus (`/metrics`) e traces distribuídos via OpenTelemetry (OTLP HTTP) |
 
 ## Tabelas
 
@@ -40,7 +40,7 @@ Nenhuma rota no Traefik e nenhuma porta publicada na máquina: o Pagamento só �
 | `POST /internal/evaluation/reset` | Evaluation (apenas com `EVALUATION_MODE=true`) | `204` após truncar `refunds`, `charges` e `idempotency_keys`; `404` fora do modo de avaliação |
 | `GET /internal/evaluation/charges` | Evaluation (apenas com `EVALUATION_MODE=true`) | `200` com `{"charges": [...]}` contendo `id`, `order_id`, `amount_cents` e `status`; `404` fora do modo de avaliação |
 | `GET /health` | Healthcheck do Docker (o binário chama a si mesmo com `-healthcheck`, porque a imagem não tem shell) | `200 {"status":"ok"}` |
-| `GET /metrics` | Prometheus (job `payment`) | Métricas do runtime Go e do processo |
+| `GET /metrics` | Prometheus (job `payment`) | Métricas de cobranças, estornos, requisições HTTP, runtime Go e processo |
 
 ### Simulação global e por requisição
 
@@ -73,10 +73,32 @@ O corpo de `POST /charges` aceita o campo opcional `simulation` ([ADR-011](../ad
 | `PAYMENT_ERROR_AFTER_CHARGE_RATE` | `0` | `${PAYMENT_ERROR_AFTER_CHARGE_RATE:-0}` |
 | `PAYMENT_DELAY_MS` | `3000` | (padrão) |
 | `EVALUATION_MODE` | `false` | `${EVALUATION_MODE:-false}` |
+| `OTEL_SERVICE_NAME` | - | `payment` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | vazio (tracing desligado) | `http://jaeger:4318` |
 
 Valores inválidos ou fora do intervalo nas variáveis `PAYMENT_*` impedem o serviço de subir. As rotas `/internal/evaluation/reset` e `/internal/evaluation/charges` só são registradas quando `EVALUATION_MODE=true` ([EVALUATION.md](../contracts/EVALUATION.md)).
 
 A senha `PAYMENT_DB_PASSWORD` fica no `.env` (modelo no `.env.example`) e é passada tanto ao container `postgres` (para o `init.sh` criar o usuário `payment_svc`) quanto ao `payment` via `DATABASE_URL`. Ao subir, o serviço abre o pool de conexões e cria as tabelas no schema `payment` se ainda não existirem.
+
+## Observabilidade
+
+O serviço segue o guia de instrumentação ([INSTRUMENTACAO.md](../guides/INSTRUMENTACAO.md)).
+
+### Métricas (`GET /metrics`)
+
+Além das métricas padrão do runtime Go e do processo, o serviço expõe:
+
+| Métrica | Tipo | Rótulos | O que mede |
+|---|---|---|---|
+| `payment_http_requests_total` | Counter | `route`, `method`, `status` | Requisições HTTP por padrão de rota (ex.: `/charges/{charge_id}`, nunca o ID), método e código |
+| `payment_http_request_duration_seconds` | Histogram | `route`, `method`, `status` | Duração das requisições HTTP por padrão de rota, método e código |
+| `payment_charges_total` | Counter | `result` | Tentativas de cobrança por resultado (`approved`, `declined`, `replayed`, `error_after_charge`, `error`) |
+| `payment_charge_duration_seconds` | Histogram | - | Duração do processamento de cobranças em segundos |
+| `payment_refunds_total` | Counter | `result` | Tentativas de estorno por resultado (`refunded`, `replayed`, `not_found`, `not_refundable`, `already_refunded`, `error`) |
+
+### Traces
+
+O roteador HTTP é envolvido por `otelhttp`, que extrai o cabeçalho W3C `traceparent` recebido do Checkout (ou de outro chamador interno) e cria um span filho dentro do mesmo trace. As rotas `/health` e `/metrics` são filtradas para evitar ruído. Quando `OTEL_EXPORTER_OTLP_ENDPOINT` está vazio, o exportador fica desligado (modo no-op, usado nos testes).
 
 ## Logs
 

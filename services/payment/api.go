@@ -19,12 +19,13 @@ const (
 )
 
 type api struct {
-	store  paymentStore
-	logger *slog.Logger
-	sim    *simulator
+	store   paymentStore
+	logger  *slog.Logger
+	sim     *simulator
+	metrics *metrics
 }
 
-func newAPI(store paymentStore, logger *slog.Logger, sim *simulator) *api {
+func newAPI(store paymentStore, logger *slog.Logger, sim *simulator, m *metrics) *api {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
@@ -32,13 +33,15 @@ func newAPI(store paymentStore, logger *slog.Logger, sim *simulator) *api {
 		sim = newSimulator(defaultSimulationConfig())
 	}
 	return &api{
-		store:  store,
-		logger: logger,
-		sim:    sim,
+		store:   store,
+		logger:  logger,
+		sim:     sim,
+		metrics: m,
 	}
 }
 
 func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	key, ok := readIdempotencyKey(w, r)
 	if !ok {
 		return
@@ -56,6 +59,7 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 
 	reqHash, err := hashRequest(req)
 	if err != nil {
+		a.metrics.recordCharge("error", started)
 		a.logger.Error("hash charge request failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		return
@@ -63,10 +67,12 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 
 	claim, err := a.store.claimKey(r.Context(), scopeCharge, key, reqHash)
 	if err != nil {
+		a.metrics.recordCharge("error", started)
 		a.handleClaimError(w, key, err)
 		return
 	}
 	if claim.replayed {
+		a.metrics.recordCharge("replayed", started)
 		w.Header().Set("Idempotent-Replayed", "true")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(claim.statusCode)
@@ -75,12 +81,14 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !sleepWithContext(r.Context(), a.sim.chargeDelay(req.Simulation)) {
+		a.metrics.recordCharge("error", started)
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
 		return
 	}
 
 	id, err := newUUID()
 	if err != nil {
+		a.metrics.recordCharge("error", started)
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
 		a.logger.Error("generate charge id failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
@@ -107,6 +115,7 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 
 	body, err := json.Marshal(c)
 	if err != nil {
+		a.metrics.recordCharge("error", started)
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
 		a.logger.Error("marshal charge failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
@@ -114,6 +123,7 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := a.store.completeCharge(r.Context(), key, c, body); err != nil {
+		a.metrics.recordCharge("error", started)
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
 		a.logger.Error("complete charge failed", "error", err, "order_id", sanitizeLogValue(req.OrderID))
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
@@ -121,10 +131,12 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.sim.shouldErrorAfterCharge(c.Status) {
+		a.metrics.recordCharge("error_after_charge", started)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		return
 	}
 
+	a.metrics.recordCharge(c.Status, started)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	w.Write(body)
@@ -191,6 +203,7 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 
 	reqHash, err := hashRequest(req)
 	if err != nil {
+		a.metrics.recordRefund("error")
 		a.logger.Error("hash refund request failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		return
@@ -198,10 +211,12 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 
 	claim, err := a.store.claimKey(r.Context(), scopeRefund, key, reqHash)
 	if err != nil {
+		a.metrics.recordRefund("error")
 		a.handleClaimError(w, key, err)
 		return
 	}
 	if claim.replayed {
+		a.metrics.recordRefund("replayed")
 		w.Header().Set("Idempotent-Replayed", "true")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(claim.statusCode)
@@ -210,12 +225,14 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !sleepWithContext(r.Context(), a.sim.refundDelay()) {
+		a.metrics.recordRefund("error")
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
 		return
 	}
 
 	refundID, err := newUUID()
 	if err != nil {
+		a.metrics.recordRefund("error")
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
 		a.logger.Error("generate refund id failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
@@ -226,12 +243,16 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errChargeNotFound):
+			a.metrics.recordRefund("not_found")
 			writeError(w, http.StatusNotFound, "charge_not_found", fmt.Sprintf("no charge with id %s", req.ChargeID))
 		case errors.Is(err, errChargeNotRefundable):
+			a.metrics.recordRefund("not_refundable")
 			writeError(w, http.StatusUnprocessableEntity, "charge_not_refundable", "only approved charges can be refunded")
 		case errors.Is(err, errChargeAlreadyRefunded):
+			a.metrics.recordRefund("already_refunded")
 			writeError(w, http.StatusConflict, "charge_already_refunded", fmt.Sprintf("charge %s was already refunded", req.ChargeID))
 		default:
+			a.metrics.recordRefund("error")
 			_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
 			a.logger.Error("complete refund failed", "error", err, "charge_id", sanitizeLogValue(req.ChargeID))
 			writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
@@ -239,6 +260,7 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.metrics.recordRefund("refunded")
 	writeJSON(w, http.StatusCreated, ref)
 }
 

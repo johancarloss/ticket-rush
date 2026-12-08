@@ -4,15 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ticketIssued holds the fields of the TicketIssued event (docs/contracts/EVENTOS.md) that the counters need.
 // Unknown fields are ignored, as the contract asks.
 type ticketIssued struct {
-	Type    string `json:"type"`
-	Version int    `json:"version"`
-	OrderID string `json:"order_id"`
-	Event   struct {
+	Type        string    `json:"type"`
+	Version     int       `json:"version"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	Traceparent string    `json:"traceparent"`
+	OrderID     string    `json:"order_id"`
+	Event       struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
 	} `json:"event"`
@@ -27,6 +30,8 @@ type sale struct {
 	EventName   string
 	Tickets     int64
 	AmountCents int64
+	OccurredAt  time.Time
+	Traceparent string
 }
 
 // parseSale reads the payload field of a stream message into the sale it represents.
@@ -55,5 +60,7 @@ func parseSale(payload string) (sale, error) {
 		EventName:   event.Event.Name,
 		Tickets:     int64(len(event.Seats)),
 		AmountCents: event.AmountCents,
+		OccurredAt:  event.OccurredAt,
+		Traceparent: event.Traceparent,
 	}, nil
 }

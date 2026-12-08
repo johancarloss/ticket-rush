@@ -55,7 +55,7 @@ No schema `stats`, criadas pelo próprio serviço ao subir ([POSTGRES.md](../inf
 |---|---|---|
 | `GET /api/stats/events/{event_id}` | Organizador, pelo Traefik com `buyer-auth@file` | `200` com os contadores; `403` sem o papel `organizer`; `404` se o evento não vendeu nada |
 | `GET /health` | Healthcheck do Docker (o binário chama a si mesmo com `-healthcheck`) | `200 {"status":"ok"}` |
-| `GET /metrics` | Prometheus (job `stats`) | Métricas do runtime Go e do processo |
+| `GET /metrics` | Prometheus (job `stats`) | Métricas HTTP, métricas do consumidor, runtime Go e processo |
 
 O Traefik só encaminha `/api/stats`; `/health` e `/metrics` ficam só na rede interna. O papel vem do `X-User-Roles` que o Guard define, e o Traefik apaga o valor que o cliente mande ([GUARD.md](../infra/GUARD.md#por-que-apagar-os-cabeçalhos-de-identidade-antes)).
 
@@ -72,8 +72,34 @@ Qualquer organizador vê qualquer evento: o `TicketIssued` não diz quem é o do
 | `PORT` | `8080` | (padrão) |
 | `DATABASE_URL` | obrigatória | `postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush` |
 | `REDIS_ADDR` | `redis:6379` | `redis:6379` |
+| `OTEL_SERVICE_NAME` | - | `stats` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | vazio (tracing desligado) | `http://jaeger:4318` |
 
 Nenhuma variável nova no `.env`: a `STATS_DB_PASSWORD` já existe.
+
+## Observabilidade
+
+O serviço segue o guia de instrumentação ([INSTRUMENTACAO.md](../guides/INSTRUMENTACAO.md)).
+
+### Métricas (`GET /metrics`)
+
+Além das métricas padrão do runtime Go e do processo, o serviço expõe:
+
+| Métrica | Tipo | Rótulos | O que mede |
+|---|---|---|---|
+| `stats_http_requests_total` | Counter | `route`, `method`, `status` | Requisições HTTP por padrão de rota (`/api/stats/events/{event_id}`, nunca o ID do evento), método e código |
+| `stats_http_request_duration_seconds` | Histogram | `route`, `method`, `status` | Duração das requisições HTTP por padrão de rota, método e código |
+| `stats_messages_total` | Counter | `result` | Mensagens do consumidor por resultado (`processed`, `duplicate`, `failed`, `dlq`) |
+| `stats_event_lag_seconds` | Histogram | - | Tempo decorrido entre `occurred_at` do evento `TicketIssued` e o início do processamento |
+
+### Traces
+
+O serviço continua traces em dois pontos:
+
+- **HTTP:** o roteador é envolvido por `otelhttp`, continuando o `traceparent` encaminhado pelo Traefik em `GET /api/stats/events/{event_id}` e ignorando `/health` e `/metrics`.
+- **Redis Streams:** ao processar cada `TicketIssued`, o consumidor extrai o campo `traceparent` do evento via propagador W3C (`TraceContext` + `Baggage`) e abre o span `process TicketIssued` no mesmo trace da compra. Erros ao gravar a venda são registrados no span.
+
+Quando `OTEL_EXPORTER_OTLP_ENDPOINT` está vazio, o exportador OTLP fica desligado.
 
 ## Logs
 

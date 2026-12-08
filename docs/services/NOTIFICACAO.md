@@ -8,8 +8,8 @@ Código em [`services/notification/`](../../services/notification/), escrito em 
 
 | Versão | O que faz |
 |---|---|
-| **Atual ([#41](https://github.com/johancarloss/ticket-rush/issues/41))** | Envia o e-mail de confirmação por SMTP (Mailpit no Compose), ignora pedido já notificado via Postgres, reprocessa pendentes de réplicas que caíram (`XCLAIM`) e move para a DLQ depois de 3 falhas |
-| [#43](https://github.com/johancarloss/ticket-rush/issues/43) | Métricas do consumidor e o trace da compra continuando na Notificação |
+| [#41](https://github.com/johancarloss/ticket-rush/issues/41) | Envia o e-mail de confirmação por SMTP (Mailpit no Compose), ignora pedido já notificado via Postgres, reprocessa pendentes de réplicas que caíram (`XCLAIM`) e move para a DLQ depois de 3 falhas |
+| **Atual ([#43](https://github.com/johancarloss/ticket-rush/issues/43))** | Métricas do consumidor no Prometheus (`/metrics`) e continuação do trace da compra via `traceparent` do evento `TicketIssued` |
 
 ## Como lê os eventos
 
@@ -70,7 +70,7 @@ Nenhuma rota no Traefik. As duas rotas existem só para a rede interna:
 | Rota | Quem chama | Resposta |
 |---|---|---|
 | `GET /health` | Healthcheck do Docker (o binário chama a si mesmo com `-healthcheck`, porque a imagem não tem shell) | `200 {"status":"ok"}` |
-| `GET /metrics` | Prometheus (job `notification`) | Métricas do runtime Go e do processo |
+| `GET /metrics` | Prometheus (job `notification`) | Métricas do consumidor, runtime Go e processo |
 
 ## Variáveis de ambiente
 
@@ -81,8 +81,27 @@ Nenhuma rota no Traefik. As duas rotas existem só para a rede interna:
 | `REDIS_ADDR` | `redis:6379` | `redis:6379` |
 | `SMTP_ADDR` | `mailpit:1025` | `mailpit:1025` |
 | `SMTP_FROM` | `no-reply@ticketrush.local` | `no-reply@ticketrush.local` |
+| `OTEL_SERVICE_NAME` | - | `notification` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | vazio (tracing desligado) | `http://jaeger:4318` |
 
 No `.env`, `MAILPIT_PORT=8186` define a porta local da interface web do Mailpit. A senha `NOTIFICATION_DB_PASSWORD` já existe no `.env.example`.
+
+## Observabilidade
+
+O serviço segue o guia de instrumentação ([INSTRUMENTACAO.md](../guides/INSTRUMENTACAO.md)).
+
+### Métricas (`GET /metrics`)
+
+Além das métricas padrão do runtime Go e do processo, o serviço expõe:
+
+| Métrica | Tipo | Rótulos | O que mede |
+|---|---|---|---|
+| `notification_messages_total` | Counter | `result` | Mensagens do consumidor por resultado (`processed`, `duplicate`, `failed`, `dlq`) |
+| `notification_event_lag_seconds` | Histogram | - | Tempo decorrido entre `occurred_at` do evento `TicketIssued` e o início do processamento |
+
+### Traces
+
+Como o Redis Streams não tem cabeçalhos, o campo `traceparent` do evento `TicketIssued` é extraído via propagador W3C (`TraceContext` + `Baggage`) antes de abrir o span `process TicketIssued`. Assim o envio do e-mail aparece no Jaeger dentro do mesmo trace da compra iniciada no Traefik e no Checkout. Erros de banco ou SMTP são registrados no span. Quando `OTEL_EXPORTER_OTLP_ENDPOINT` está vazio, o exportador fica desligado.
 
 ## Logs
 

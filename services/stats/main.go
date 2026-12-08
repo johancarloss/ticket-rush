@@ -35,6 +35,13 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
+	shutdownTracing, err := setupTracing(context.Background())
+	if err != nil {
+		logger.Error("tracing setup failed", "error", err)
+		os.Exit(1)
+	}
+	telemetry := newMetrics()
+
 	pool, err := pgxpool.New(context.Background(), mustEnv("DATABASE_URL"))
 	if err != nil {
 		logger.Error("invalid DATABASE_URL", "error", err)
@@ -59,17 +66,18 @@ func main() {
 		logger.Error("hostname unavailable", "error", err)
 		os.Exit(1)
 	}
-	tickets := newConsumer(redisClient, ticketsStream, statsGroup, consumerName, recordSaleHandler(logger, sales), sales.ping, logger)
+	tickets := newConsumer(redisClient, ticketsStream, statsGroup, consumerName, recordSaleHandler(logger, sales, telemetry), sales.ping, logger)
+	tickets.metrics = telemetry
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", handleHealth)
-	mux.HandleFunc("GET /api/stats/events/{event_id}", eventSalesHandler(logger, sales))
+	mux.HandleFunc("GET /api/stats/events/{event_id}", telemetry.observeHTTP("/api/stats/events/{event_id}", eventSalesHandler(logger, sales)))
 	// No Traefik router matches /metrics, so only the Compose networks reach it.
-	mux.Handle("GET /metrics", newMetrics().handler())
+	mux.Handle("GET /metrics", telemetry.handler())
 
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           traced(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -99,6 +107,9 @@ func main() {
 		logger.Error("shutdown failed", "error", err)
 	}
 	<-consumed
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Error("tracing shutdown failed", "error", err)
+	}
 	logger.Info("stats stopped")
 }
 
