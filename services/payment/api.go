@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -118,7 +119,7 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := a.store.completeCharge(r.Context(), key, c, body); err != nil {
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
-		a.logger.Error("complete charge failed", "error", err, "order_id", req.OrderID)
+		a.logger.Error("complete charge failed", "error", err, "order_id", sanitizeLogValue(req.OrderID))
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		return
 	}
@@ -137,7 +138,7 @@ func (a *api) handleListCharges(w http.ResponseWriter, r *http.Request) {
 
 	items, err := a.store.listChargesByOrder(r.Context(), orderID)
 	if err != nil {
-		a.logger.Error("list charges failed", "error", err, "order_id", orderID)
+		a.logger.Error("list charges failed", "error", err, "order_id", sanitizeLogValue(orderID))
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
@@ -163,7 +164,7 @@ func (a *api) handleGetCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.logger.Error("get charge failed", "error", err, "charge_id", chargeID)
+		a.logger.Error("get charge failed", "error", err, "charge_id", sanitizeLogValue(chargeID))
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
@@ -226,7 +227,7 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "charge_already_refunded", fmt.Sprintf("charge %s was already refunded", req.ChargeID))
 		default:
 			_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
-			a.logger.Error("complete refund failed", "error", err, "charge_id", req.ChargeID)
+			a.logger.Error("complete refund failed", "error", err, "charge_id", sanitizeLogValue(req.ChargeID))
 			writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		}
 		return
@@ -299,6 +300,11 @@ func hashRequest(v any) (string, error) {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func sanitizeLogValue(s string) string {
+	s = strings.ReplaceAll(s, "\n", "")
+	return strings.ReplaceAll(s, "\r", "")
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
