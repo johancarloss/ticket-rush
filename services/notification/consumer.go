@@ -4,47 +4,52 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// handler processes one stream message. Returning nil acknowledges the message; an error leaves it pending.
 type handler func(ctx context.Context, message redis.XMessage) error
 
-// consumer reads a Redis stream through a consumer group (ADR-006): every group receives every message, and a
-// message is acknowledged with XACK only after the handler succeeds, so a crash in the middle never loses it.
 type consumer struct {
-	client   *redis.Client
-	stream   string
-	group    string
-	name     string
-	handle   handler
-	logger   *slog.Logger
-	block    time.Duration
-	batch    int64
-	retryMin time.Duration
-	retryMax time.Duration
+	client      *redis.Client
+	stream      string
+	deadStream  string
+	group       string
+	name        string
+	handle      handler
+	ready       func(context.Context) error
+	logger      *slog.Logger
+	maxAttempts int64
+	minIdle     time.Duration
+	block       time.Duration
+	batch       int64
+	retryMin    time.Duration
+	retryMax    time.Duration
 }
 
-func newConsumer(client *redis.Client, stream, group, name string, handle handler, logger *slog.Logger) *consumer {
+func newConsumer(client *redis.Client, stream, group, name string, handle handler, ready func(context.Context) error,
+	logger *slog.Logger) *consumer {
 	return &consumer{
-		client:   client,
-		stream:   stream,
-		group:    group,
-		name:     name,
-		handle:   handle,
-		logger:   logger.With("stream", stream, "group", group, "consumer", name),
-		block:    2 * time.Second,
-		batch:    10,
-		retryMin: 500 * time.Millisecond,
-		retryMax: 10 * time.Second,
+		client:      client,
+		stream:      stream,
+		deadStream:  stream + ".dead",
+		group:       group,
+		name:        name,
+		handle:      handle,
+		ready:       ready,
+		logger:      logger.With("stream", stream, "group", group, "consumer", name),
+		maxAttempts: 3,
+		minIdle:     5 * time.Second,
+		block:       2 * time.Second,
+		batch:       10,
+		retryMin:    500 * time.Millisecond,
+		retryMax:    10 * time.Second,
 	}
 }
 
-// run consumes until ctx is cancelled. A message already being handled is finished before it returns, so a
-// SIGTERM never leaves an e-mail half sent. While Redis is unreachable it keeps retrying with backoff.
 func (c *consumer) run(ctx context.Context) {
 	wait := c.retryMin
 	for ctx.Err() == nil {
@@ -53,11 +58,10 @@ func (c *consumer) run(ctx context.Context) {
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		// A consumer that ran for a while recovered from the last outage; the next one starts with a short wait.
 		if time.Since(started) > c.retryMax {
 			wait = c.retryMin
 		}
-		c.logger.Warn("redis unavailable, retrying", "error", err.Error(), "retry_in", wait.String())
+		c.logger.Warn("consumer paused", "error", err.Error(), "retry_in", wait.String())
 		select {
 		case <-ctx.Done():
 			return
@@ -71,23 +75,23 @@ func (c *consumer) consume(ctx context.Context) error {
 	if err := c.ensureGroup(ctx); err != nil {
 		return err
 	}
-	// Messages this consumer read before a crash and never acknowledged come back first.
-	if err := c.drainPending(ctx); err != nil {
-		return err
-	}
 	c.logger.Info("consumer started")
 	for ctx.Err() == nil {
-		messages, err := c.read(ctx, ">")
+		if err := c.ready(ctx); err != nil {
+			return err
+		}
+		if err := c.retryPending(ctx); err != nil {
+			return err
+		}
+		messages, err := c.readNew(ctx)
 		if err != nil {
 			return err
 		}
-		c.processAll(ctx, messages)
+		c.processAll(ctx, messages, func(redis.XMessage) int64 { return 1 })
 	}
 	return nil
 }
 
-// ensureGroup creates the group at the start of the stream, so events published before the service ever ran are
-// still processed. The group already existing is the normal case after the first start.
 func (c *consumer) ensureGroup(ctx context.Context) error {
 	err := c.client.XGroupCreateMkStream(ctx, c.stream, c.group, "0").Err()
 	if err != nil && !strings.HasPrefix(err.Error(), "BUSYGROUP") {
@@ -96,38 +100,14 @@ func (c *consumer) ensureGroup(ctx context.Context) error {
 	return nil
 }
 
-// drainPending walks this consumer's pending list from the start. The cursor moves past every message read, so a
-// message that keeps failing is tried once per start instead of blocking the ones after it.
-func (c *consumer) drainPending(ctx context.Context) error {
-	cursor := "0"
-	for ctx.Err() == nil {
-		messages, err := c.read(ctx, cursor)
-		if err != nil {
-			return err
-		}
-		if len(messages) == 0 {
-			return nil
-		}
-		c.processAll(ctx, messages)
-		cursor = messages[len(messages)-1].ID
-	}
-	return nil
-}
-
-// read returns new messages (">") or this consumer's pending messages after the given ID. An empty result after
-// the block time is not an error.
-func (c *consumer) read(ctx context.Context, id string) ([]redis.XMessage, error) {
-	args := &redis.XReadGroupArgs{
+func (c *consumer) readNew(ctx context.Context) ([]redis.XMessage, error) {
+	streams, err := c.client.XReadGroup(ctx, &redis.XReadGroupArgs{
 		Group:    c.group,
 		Consumer: c.name,
-		Streams:  []string{c.stream, id},
+		Streams:  []string{c.stream, ">"},
 		Count:    c.batch,
-	}
-	// Pending messages are already there; only new ones are worth waiting for.
-	if id == ">" {
-		args.Block = c.block
-	}
-	streams, err := c.client.XReadGroup(ctx, args).Result()
+		Block:    c.block,
+	}).Result()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -137,22 +117,87 @@ func (c *consumer) read(ctx context.Context, id string) ([]redis.XMessage, error
 	return streams[0].Messages, nil
 }
 
-func (c *consumer) processAll(ctx context.Context, messages []redis.XMessage) {
-	// Detached from ctx: on shutdown the batch already read is finished instead of cut in half.
+// XPENDING returns the delivery count, which XAUTOCLAIM does not; XCLAIM with the same minIdle
+// ensures two replicas never claim the same message.
+func (c *consumer) retryPending(ctx context.Context) error {
+	pending, err := c.client.XPendingExt(ctx, &redis.XPendingExtArgs{
+		Stream: c.stream,
+		Group:  c.group,
+		Idle:   c.minIdle,
+		Start:  "-",
+		End:    "+",
+		Count:  c.batch,
+	}).Result()
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	deliveries := make(map[string]int64, len(pending))
+	ids := make([]string, 0, len(pending))
+	for _, entry := range pending {
+		deliveries[entry.ID] = entry.RetryCount
+		ids = append(ids, entry.ID)
+	}
+	claimed, err := c.client.XClaim(ctx, &redis.XClaimArgs{
+		Stream:   c.stream,
+		Group:    c.group,
+		Consumer: c.name,
+		MinIdle:  c.minIdle,
+		Messages: ids,
+	}).Result()
+	if err != nil {
+		return err
+	}
+	c.processAll(ctx, claimed, func(message redis.XMessage) int64 { return deliveries[message.ID] + 1 })
+	return nil
+}
+
+func (c *consumer) processAll(ctx context.Context, messages []redis.XMessage, attemptOf func(redis.XMessage) int64) {
 	work := context.WithoutCancel(ctx)
 	for _, message := range messages {
-		c.process(work, message)
+		c.process(work, message, attemptOf(message))
 	}
 }
 
-func (c *consumer) process(ctx context.Context, message redis.XMessage) {
-	if err := c.handle(ctx, message); err != nil {
-		// Left pending: it is read again on the next start. Retry and the DLQ come with issue #41.
-		c.logger.Error("message failed, left pending", "message_id", message.ID, "error", err.Error())
+func (c *consumer) process(ctx context.Context, message redis.XMessage, attempt int64) {
+	if attempt > c.maxAttempts {
+		c.deadLetter(ctx, message, attempt-1, errors.New("delivered too many times without finishing"))
 		return
 	}
-	if err := c.client.XAck(ctx, c.stream, c.group, message.ID).Err(); err != nil {
-		// The message stays pending and is handled again; consumers ignore repeated orders (ADR-006).
-		c.logger.Error("ack failed", "message_id", message.ID, "error", err.Error())
+	err := c.handle(ctx, message)
+	if err == nil {
+		if err := c.client.XAck(ctx, c.stream, c.group, message.ID).Err(); err != nil {
+			c.logger.Error("ack failed", "message_id", message.ID, "error", err.Error())
+		}
+		return
 	}
+	if attempt >= c.maxAttempts {
+		c.deadLetter(ctx, message, attempt, err)
+		return
+	}
+	c.logger.Warn("message failed, will retry", "message_id", message.ID, "attempt", attempt, "error", err.Error())
+}
+
+func (c *consumer) deadLetter(ctx context.Context, message redis.XMessage, attempts int64, cause error) {
+	payload, _ := message.Values["payload"].(string)
+	_, err := c.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.XAdd(ctx, &redis.XAddArgs{Stream: c.deadStream, Values: map[string]any{
+			"payload":   payload,
+			"source_id": message.ID,
+			"group":     c.group,
+			"attempts":  strconv.FormatInt(attempts, 10),
+			"error":     cause.Error(),
+		}})
+		pipe.XAck(ctx, c.stream, c.group, message.ID)
+		return nil
+	})
+	if err != nil {
+		c.logger.Error("dead-letter failed", "message_id", message.ID, "error", err.Error())
+		return
+	}
+	c.logger.Error("message sent to dead-letter stream", "message_id", message.ID, "dead_stream", c.deadStream,
+		"attempts", attempts, "error", cause.Error())
 }
