@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -37,7 +38,15 @@ func TestParseSaleReadsTheContractExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := sale{OrderID: "7", EventID: "show-2026-12-01", EventName: "Show de Abertura", Tickets: 2, AmountCents: 40000}
+	want := sale{
+		OrderID:     "7",
+		EventID:     "show-2026-12-01",
+		EventName:   "Show de Abertura",
+		Tickets:     2,
+		AmountCents: 40000,
+		OccurredAt:  time.Date(2026, 11, 20, 14, 3, 12, 481_000_000, time.UTC),
+		Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	}
 	if got != want {
 		t.Fatalf("sale = %+v, want %+v", got, want)
 	}
@@ -80,7 +89,7 @@ func (f *fakeRecorder) recordSale(_ context.Context, s sale) (bool, error) {
 
 func TestRepeatedOrderIsAcknowledgedWithoutCounting(t *testing.T) {
 	sales := &fakeRecorder{recorded: map[string]bool{}}
-	handle := recordSaleHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), sales)
+	handle := recordSaleHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), sales, nil)
 	message := redis.XMessage{ID: "1-0", Values: map[string]any{"payload": validPayload}}
 
 	for range 2 {
@@ -95,7 +104,7 @@ func TestRepeatedOrderIsAcknowledgedWithoutCounting(t *testing.T) {
 
 func TestStoreErrorLeavesTheMessageForRetry(t *testing.T) {
 	sales := &fakeRecorder{err: errors.New("connection refused")}
-	handle := recordSaleHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), sales)
+	handle := recordSaleHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), sales, nil)
 
 	err := handle(context.Background(), redis.XMessage{ID: "1-0", Values: map[string]any{"payload": validPayload}})
 	if err == nil {
