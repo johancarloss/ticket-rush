@@ -19,6 +19,7 @@ info:
     | Mesma chave e mesmo corpo, primeira chamada já terminou | Devolve a resposta gravada (mesmo código e mesmo corpo), com `Idempotent-Replayed: true`, sem cobrar ou estornar de novo |
     | Mesma chave e mesmo corpo, primeira chamada ainda em andamento | `409` com `error: request_in_progress` e `Retry-After`; repetir depois com a mesma chave |
     | Mesma chave com corpo diferente | `409` com `error: idempotency_key_reused`; nada é executado |
+    | Primeira chamada cobrou mas devolveu `500` simulado (`error_after_charge_rate`) | O `500` simulado não é gravado como resposta da chave; a repetição devolve `201` com a cobrança gravada e `Idempotent-Replayed: true` |
 
     As chaves de cobrança e de estorno são independentes. O Checkout deriva as duas do ID do pedido
     (ADR-001, regra 3), por exemplo `charge-<order_id>` e `refund-<order_id>`, para que um retry depois de
@@ -390,6 +391,13 @@ components:
         currency:
           type: string
           const: BRL
+        simulation:
+          type: string
+          enum: [approve, decline, delay]
+          description: |
+            Simulação opcional por requisição usada no perfil de teste (ADR-011): `approve` força aprovação,
+            `decline` força recusa (`card_declined`) e `delay` aplica atraso antes de aprovar. Tem prioridade
+            sobre a taxa global de falhas.
 
     Charge:
       type: object
