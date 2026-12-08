@@ -67,6 +67,7 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Segundo slot das Estatísticas (só durante um deploy, perfil `deploy`) | [DEPLOY.md](DEPLOY.md) |
 | Evaluation (só com `--profile evaluation`) | [kit-avaliacao/README.md](../../kit-avaliacao/README.md#rotas-de-teste) |
 | Notificação | [NOTIFICACAO.md](../services/NOTIFICACAO.md) |
+| Pagamento | [PAGAMENTO.md](../services/PAGAMENTO.md) |
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |
 
-Os outros serviços da aplicação (Inventário, Checkout, Pagamento) ainda não estão no Compose; cada um entra com o próprio esqueleto.
+Os outros serviços da aplicação (Inventário, Checkout) ainda não estão no Compose; cada um entra com o próprio esqueleto.
