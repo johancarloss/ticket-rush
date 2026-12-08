@@ -15,24 +15,26 @@ import (
 )
 
 const (
-	defaultDelayDuration = 3 * time.Second
-	maxRequestBodyBytes  = 1 << 20
+	maxRequestBodyBytes = 1 << 20
 )
 
 type api struct {
-	store         paymentStore
-	logger        *slog.Logger
-	delayDuration time.Duration
+	store  paymentStore
+	logger *slog.Logger
+	sim    *simulator
 }
 
-func newAPI(store paymentStore, logger *slog.Logger) *api {
+func newAPI(store paymentStore, logger *slog.Logger, sim *simulator) *api {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
+	if sim == nil {
+		sim = newSimulator(defaultSimulationConfig())
+	}
 	return &api{
-		store:         store,
-		logger:        logger,
-		delayDuration: defaultDelayDuration,
+		store:  store,
+		logger: logger,
+		sim:    sim,
 	}
 }
 
@@ -72,15 +74,9 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Simulation == "delay" && a.delayDuration > 0 {
-		timer := time.NewTimer(a.delayDuration)
-		select {
-		case <-timer.C:
-		case <-r.Context().Done():
-			timer.Stop()
-			_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
-			return
-		}
+	if !sleepWithContext(r.Context(), a.sim.chargeDelay(req.Simulation)) {
+		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
+		return
 	}
 
 	id, err := newUUID()
@@ -93,7 +89,7 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 
 	status := chargeStatusApproved
 	var declineReason *string
-	if req.Simulation == "decline" {
+	if a.sim.shouldDecline(req.Simulation) {
 		status = chargeStatusDeclined
 		reason := declineReasonCardDeclined
 		declineReason = &reason
@@ -120,6 +116,11 @@ func (a *api) handleCreateCharge(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.store.completeCharge(r.Context(), key, c, body); err != nil {
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeCharge, key)
 		a.logger.Error("complete charge failed", "error", err, "order_id", sanitizeLogValue(req.OrderID))
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
+		return
+	}
+
+	if a.sim.shouldErrorAfterCharge(c.Status) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error, retry with the same Idempotency-Key")
 		return
 	}
@@ -208,6 +209,11 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !sleepWithContext(r.Context(), a.sim.refundDelay()) {
+		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
+		return
+	}
+
 	refundID, err := newUUID()
 	if err != nil {
 		_ = a.store.releaseKey(context.WithoutCancel(r.Context()), scopeRefund, key)
@@ -234,6 +240,75 @@ func (a *api) handleCreateRefund(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, ref)
+}
+
+func (a *api) handleGetSimulation(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.sim.get())
+}
+
+func (a *api) handleUpdateSimulation(w http.ResponseWriter, r *http.Request) {
+	var req simulationUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	cfg, msg := a.sim.update(req)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (a *api) handleEvaluationReset(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.resetEvaluationData(r.Context()); err != nil {
+		a.logger.Error("reset evaluation data failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type evaluationCharge struct {
+	ID          string `json:"id"`
+	OrderID     string `json:"order_id"`
+	AmountCents int64  `json:"amount_cents"`
+	Status      string `json:"status"`
+}
+
+func (a *api) handleEvaluationListCharges(w http.ResponseWriter, r *http.Request) {
+	charges, err := a.store.listAllCharges(r.Context())
+	if err != nil {
+		a.logger.Error("list evaluation charges failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	out := make([]evaluationCharge, 0, len(charges))
+	for _, c := range charges {
+		out = append(out, evaluationCharge{
+			ID:          c.ID,
+			OrderID:     c.OrderID,
+			AmountCents: c.AmountCents,
+			Status:      c.Status,
+		})
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Charges []evaluationCharge `json:"charges"`
+	}{Charges: out})
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (a *api) handleClaimError(w http.ResponseWriter, key string, err error) {

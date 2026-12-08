@@ -43,7 +43,7 @@ func uniqueID(t *testing.T, prefix string) string {
 
 func TestPGConcurrentChargesCreateSingleRow(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil))
+	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	key := uniqueID(t, "charge-key")
@@ -118,7 +118,7 @@ func TestPGConcurrentChargesCreateSingleRow(t *testing.T) {
 
 func TestPGConcurrentAndRepeatedRefundsCreateSingleRow(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil))
+	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	chargeRec := doRequest(mux, http.MethodPost, "/charges", uniqueID(t, "charge"), `{"order_id":"`+orderID+`","amount_cents":25000,"currency":"BRL"}`)
@@ -198,7 +198,7 @@ func TestPGConcurrentAndRepeatedRefundsCreateSingleRow(t *testing.T) {
 
 func TestPGIdempotencyKeyReusedWithDifferentBody(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil))
+	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
 
 	key := uniqueID(t, "reuse-key")
 	orderID := uniqueID(t, "order")
@@ -215,7 +215,7 @@ func TestPGIdempotencyKeyReusedWithDifferentBody(t *testing.T) {
 
 func TestPGListChargesByOrderOldestToNewest(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil))
+	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	r1 := doRequest(mux, http.MethodPost, "/charges", uniqueID(t, "c1"), `{"order_id":"`+orderID+`","amount_cents":10000,"currency":"BRL","simulation":"decline"}`)
@@ -240,5 +240,65 @@ func TestPGListChargesByOrderOldestToNewest(t *testing.T) {
 	}
 	if len(list.Items) != 2 || list.Items[0].ID != c1.ID || list.Items[1].ID != c2.ID {
 		t.Fatalf("expected [%s, %s], got %+v", c1.ID, c2.ID, list.Items)
+	}
+}
+
+func TestPGEvaluationListAllChargesAndReset(t *testing.T) {
+	s := testPGStore(t)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil), true)
+
+	orderID := uniqueID(t, "eval-order")
+	chargeKey := uniqueID(t, "eval-charge")
+	rCharge := doRequest(mux, http.MethodPost, "/charges", chargeKey, `{"order_id":"`+orderID+`","amount_cents":15000,"currency":"BRL"}`)
+	if rCharge.Code != http.StatusCreated {
+		t.Fatalf("create charge failed: %d %s", rCharge.Code, rCharge.Body.String())
+	}
+	var c charge
+	if err := json.Unmarshal(rCharge.Body.Bytes(), &c); err != nil {
+		t.Fatal(err)
+	}
+
+	rRefund := doRequest(mux, http.MethodPost, "/refunds", uniqueID(t, "eval-refund"), `{"charge_id":"`+c.ID+`"}`)
+	if rRefund.Code != http.StatusCreated {
+		t.Fatalf("create refund failed: %d %s", rRefund.Code, rRefund.Body.String())
+	}
+
+	all, err := s.listAllCharges(context.Background())
+	if err != nil {
+		t.Fatalf("listAllCharges failed: %v", err)
+	}
+	found := false
+	for _, item := range all {
+		if item.ID == c.ID && item.Status == chargeStatusRefunded {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected charge %s in listAllCharges output", c.ID)
+	}
+
+	rReset := doRequest(mux, http.MethodPost, "/internal/evaluation/reset", "", "")
+	if rReset.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on evaluation reset, got %d: %s", rReset.Code, rReset.Body.String())
+	}
+
+	rListAfter := doRequest(mux, http.MethodGet, "/internal/evaluation/charges", "", "")
+	if rListAfter.Code != http.StatusOK {
+		t.Fatalf("expected 200 on evaluation charges after reset, got %d: %s", rListAfter.Code, rListAfter.Body.String())
+	}
+	if rListAfter.Body.String() != `{"charges":[]}` {
+		t.Fatalf("expected empty charges after reset, got %s", rListAfter.Body.String())
+	}
+
+	var refundsCount, keysCount int
+	if err := s.pool.QueryRow(context.Background(), `SELECT count(*) FROM refunds`).Scan(&refundsCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pool.QueryRow(context.Background(), `SELECT count(*) FROM idempotency_keys`).Scan(&keysCount); err != nil {
+		t.Fatal(err)
+	}
+	if refundsCount != 0 || keysCount != 0 {
+		t.Fatalf("expected 0 refunds and 0 idempotency_keys after reset, got refunds=%d keys=%d", refundsCount, keysCount)
 	}
 }

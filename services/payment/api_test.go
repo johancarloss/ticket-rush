@@ -156,6 +156,23 @@ func (m *memStore) listChargesByOrder(_ context.Context, orderID string) ([]char
 	return items, nil
 }
 
+func (m *memStore) listAllCharges(_ context.Context) ([]charge, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	items := make([]charge, 0, len(m.charges))
+	for _, c := range m.charges {
+		items = append(items, c)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].CreatedAt.Before(items[j].CreatedAt)
+	})
+	return items, nil
+}
+
 func (m *memStore) getCharge(_ context.Context, chargeID string) (charge, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -167,12 +184,22 @@ func (m *memStore) getCharge(_ context.Context, chargeID string) (charge, error)
 	return c, nil
 }
 
+func (m *memStore) resetEvaluationData(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.charges = make(map[string]charge)
+	m.refunds = make(map[string]refund)
+	m.keys = make(map[string]memKey)
+	return nil
+}
+
 func newTestMux(t *testing.T) (*http.ServeMux, *api, *memStore) {
 	t.Helper()
 	st := newMemStore()
-	a := newAPI(st, nil)
-	a.delayDuration = 40 * time.Millisecond
-	return newMux(newMetrics(), a), a, st
+	sim := newSimulator(simulationConfig{DelayMS: 40})
+	a := newAPI(st, nil, sim)
+	return newMux(newMetrics(), a, false), a, st
 }
 
 func doRequest(mux *http.ServeMux, method, target, key, body string) *httptest.ResponseRecorder {
@@ -210,7 +237,7 @@ func decodeErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestCreateChargeApprovedDeclinedAndDelay(t *testing.T) {
-	mux, a, _ := newTestMux(t)
+	mux, _, _ := newTestMux(t)
 
 	rec := doRequest(mux, http.MethodPost, "/charges", "charge-1", `{"order_id":"7","amount_cents":40000,"currency":"BRL"}`)
 	if rec.Code != http.StatusCreated {
@@ -257,8 +284,8 @@ func TestCreateChargeApprovedDeclinedAndDelay(t *testing.T) {
 	if recDelay.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d: %s", recDelay.Code, recDelay.Body.String())
 	}
-	if elapsed < a.delayDuration {
-		t.Fatalf("expected delay of at least %v, took %v", a.delayDuration, elapsed)
+	if elapsed < 40*time.Millisecond {
+		t.Fatalf("expected delay of at least 40ms, took %v", elapsed)
 	}
 	var cDelay charge
 	if err := json.Unmarshal(recDelay.Body.Bytes(), &cDelay); err != nil {
@@ -297,7 +324,9 @@ func TestCreateChargeIdempotencyReplayReusedAndInProgress(t *testing.T) {
 		t.Fatalf("expected idempotency_key_reused, got %q", code)
 	}
 
-	a.delayDuration = 120 * time.Millisecond
+	a.sim.mu.Lock()
+	a.sim.cfg.DelayMS = 120
+	a.sim.mu.Unlock()
 	delayBody := `{"order_id":"11","amount_cents":15000,"currency":"BRL","simulation":"delay"}`
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -324,7 +353,9 @@ func TestCreateChargeIdempotencyReplayReusedAndInProgress(t *testing.T) {
 
 func TestCreateChargeDelayCanceledReleasesKey(t *testing.T) {
 	mux, a, _ := newTestMux(t)
-	a.delayDuration = 200 * time.Millisecond
+	a.sim.mu.Lock()
+	a.sim.cfg.DelayMS = 200
+	a.sim.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/charges", strings.NewReader(`{"order_id":"12","amount_cents":1000,"currency":"BRL","simulation":"delay"}`)).WithContext(ctx)
@@ -337,7 +368,9 @@ func TestCreateChargeDelayCanceledReleasesKey(t *testing.T) {
 	}()
 	mux.ServeHTTP(rec, req)
 
-	a.delayDuration = 0
+	a.sim.mu.Lock()
+	a.sim.cfg.DelayMS = 0
+	a.sim.mu.Unlock()
 	retry := doRequest(mux, http.MethodPost, "/charges", "charge-12", `{"order_id":"12","amount_cents":1000,"currency":"BRL","simulation":"delay"}`)
 	if retry.Code != http.StatusCreated {
 		t.Fatalf("expected 201 on retry after cancel, got %d: %s", retry.Code, retry.Body.String())
