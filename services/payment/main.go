@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -24,9 +27,25 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
+	pool, err := pgxpool.New(context.Background(), mustEnv("DATABASE_URL"))
+	if err != nil {
+		logger.Error("invalid DATABASE_URL", "error", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	st := &pgStore{pool: pool}
+	migrateCtx, cancelMigrate := context.WithTimeout(context.Background(), 30*time.Second)
+	err = st.migrate(migrateCtx)
+	cancelMigrate()
+	if err != nil {
+		logger.Error("creating tables failed", "error", err)
+		os.Exit(1)
+	}
+
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newMux(newMetrics()),
+		Handler:           newMux(newMetrics(), newAPI(st, logger)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -51,10 +70,16 @@ func main() {
 	logger.Info("payment stopped")
 }
 
-func newMux(m *metrics) *http.ServeMux {
+func newMux(m *metrics, a *api) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.Handle("GET /metrics", m.handler())
+	if a != nil {
+		mux.HandleFunc("POST /charges", a.handleCreateCharge)
+		mux.HandleFunc("GET /charges", a.handleListCharges)
+		mux.HandleFunc("GET /charges/{charge_id}", a.handleGetCharge)
+		mux.HandleFunc("POST /refunds", a.handleCreateRefund)
+	}
 	return mux
 }
 
@@ -78,6 +103,15 @@ func healthcheckURL(url string) int {
 		return 1
 	}
 	return 0
+}
+
+func mustEnv(key string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		fmt.Fprintf(os.Stderr, "missing required environment variable %s\n", key)
+		os.Exit(1)
+	}
+	return value
 }
 
 func envOr(key, fallback string) string {
