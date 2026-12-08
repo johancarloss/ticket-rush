@@ -245,8 +245,9 @@ paths:
       summary: Mudar a simulação de falhas sem reiniciar o serviço
       description: |
         Troca todos os valores de uma vez e vale a partir da próxima requisição. Os valores iniciais vêm das
-        variáveis de ambiente `PAYMENT_FAIL_RATE`, `PAYMENT_LATENCY_MS` e `PAYMENT_ERROR_AFTER_CHARGE_RATE`, e
-        uma reinicialização volta para eles. Usada nos testes de resiliência R2 a R4 (`docs/TESTES.md`).
+        variáveis de ambiente `PAYMENT_FAIL_RATE`, `PAYMENT_LATENCY_MS`, `PAYMENT_ERROR_AFTER_CHARGE_RATE` e
+        `PAYMENT_DELAY_MS`, e uma reinicialização volta para eles. Se `delay_ms` for omitido no `PUT`, o valor
+        atual é mantido. Usada nos testes de resiliência R2 a R4 (`docs/TESTES.md`) e pelo serviço `evaluation`.
       requestBody:
         required: true
         content:
@@ -507,6 +508,13 @@ components:
             Fração das cobranças aprovadas que são gravadas e respondidas com `500`, simulando o Pagamento que
             cobra e cai antes de responder (o caso que leva o pedido a `AWAITING_REFUND`). Uma repetição com a
             mesma chave devolve a cobrança aprovada.
+        delay_ms:
+          type: integer
+          minimum: 0
+          maximum: 60000
+          description: |
+            Atraso fixo em milissegundos aplicado a cobranças com `simulation: delay`. Opcional no `PUT`
+            (quando omitido, mantém o valor em vigor); padrão de 3000 ms (`PAYMENT_DELAY_MS`).
 
     Error:
       type: object

@@ -9,8 +9,8 @@ Código em [`services/payment/`](../../services/payment/), escrito em Go. Contra
 | Versão | O que faz |
 |---|---|
 | Esqueleto | Sobe no Compose, responde `GET /health` e `GET /metrics`, e tem usuário `payment_svc` e schema `payment` no PostgreSQL |
-| **[#29](https://github.com/johancarloss/ticket-rush/issues/29) (atual)** | Rotas de cobrança e estorno (`/charges`, `/refunds`) com persistência no schema `payment`, idempotência por `Idempotency-Key` e campo `simulation` por requisição |
-| [#30](https://github.com/johancarloss/ticket-rush/issues/30) | Simulação global de falhas, latência e erro após cobrança (`/internal/simulation`) |
+| [#29](https://github.com/johancarloss/ticket-rush/issues/29) | Rotas de cobrança e estorno (`/charges`, `/refunds`) com persistência no schema `payment`, idempotência por `Idempotency-Key` e campo `simulation` por requisição |
+| **[#30](https://github.com/johancarloss/ticket-rush/issues/30) (atual)** | Simulação global de falhas, latência e erro após cobrança (`/internal/simulation`) e rotas internas do kit de avaliação (`EVALUATION_MODE=true`) |
 | [#43](https://github.com/johancarloss/ticket-rush/issues/43) | Métricas de negócio e traces distribuídos |
 
 ## Tabelas
@@ -31,22 +31,36 @@ Nenhuma rota no Traefik e nenhuma porta publicada na máquina: o Pagamento só �
 
 | Rota | Quem chama | Resposta |
 |---|---|---|
-| `POST /charges` | Checkout | `201` com a cobrança (`approved` ou `declined`); `400` (`missing_idempotency_key` ou `invalid_request`); `409` (`idempotency_key_reused` ou `request_in_progress`) |
+| `POST /charges` | Checkout | `201` com a cobrança (`approved` ou `declined`); `400` (`missing_idempotency_key` ou `invalid_request`); `409` (`idempotency_key_reused` ou `request_in_progress`); `500` (`internal_error`, inclusive quando `error_after_charge_rate` dispara após gravar a cobrança) |
 | `GET /charges?order_id=` | Job de recuperação do Checkout | `200` com `{"items": [...]}` em ordem cronológica (lista vazia se não houver cobrança); `400` sem `order_id` válido |
 | `GET /charges/{charge_id}` | Checkout / inspeção | `200` com a cobrança atual; `404` (`charge_not_found`) |
 | `POST /refunds` | Checkout / job de recuperação | `201` com o estorno; `400`; `404` (`charge_not_found`); `409` (`charge_already_refunded`, `idempotency_key_reused` ou `request_in_progress`); `422` (`charge_not_refundable`) |
+| `GET /internal/simulation` | Testes de resiliência / Evaluation | `200` com a configuração de simulação em vigor (`fail_rate`, `latency_ms`, `error_after_charge_rate`, `delay_ms`) |
+| `PUT /internal/simulation` | Testes de resiliência / Evaluation | `200` com a configuração aplicada imediatamente; `400` (`invalid_request`) |
+| `POST /internal/evaluation/reset` | Evaluation (apenas com `EVALUATION_MODE=true`) | `204` após truncar `refunds`, `charges` e `idempotency_keys`; `404` fora do modo de avaliação |
+| `GET /internal/evaluation/charges` | Evaluation (apenas com `EVALUATION_MODE=true`) | `200` com `{"charges": [...]}` contendo `id`, `order_id`, `amount_cents` e `status`; `404` fora do modo de avaliação |
 | `GET /health` | Healthcheck do Docker (o binário chama a si mesmo com `-healthcheck`, porque a imagem não tem shell) | `200 {"status":"ok"}` |
 | `GET /metrics` | Prometheus (job `payment`) | Métricas do runtime Go e do processo |
 
-### Simulação por requisição
+### Simulação global e por requisição
 
-O corpo de `POST /charges` aceita o campo opcional `simulation` ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)):
+A simulação global vale para todas as requisições sem `simulation` explícito e pode ser alterada em tempo de execução via `PUT /internal/simulation`:
+
+| Campo | Intervalo | Efeito |
+|---|---|---|
+| `fail_rate` | `0` a `1` | Fração das cobranças sem `simulation` recusadas com `status: declined` e `decline_reason: card_declined` (HTTP `201`) |
+| `latency_ms` | `0` a `60000` | Atraso médio em milissegundos aplicado a `POST /charges` e `POST /refunds`, com jitter uniforme entre `0.5x` e `1.5x` (`0` desliga). Se o cliente cancelar a requisição durante a espera, a chave `in_progress` é liberada |
+| `error_after_charge_rate` | `0` a `1` | Fração das cobranças aprovadas que são gravadas no banco (com `201` salvo na chave de idempotência) e respondidas com `500 internal_error`. A repetição com a mesma `Idempotency-Key` devolve `201` com `Idempotent-Replayed: true` |
+| `delay_ms` | `0` a `60000` | Atraso fixo em milissegundos usado por `simulation: delay`. Opcional no `PUT` (quando omitido, mantém o valor atual) |
+
+O corpo de `POST /charges` aceita o campo opcional `simulation` ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)), que tem precedência sobre `fail_rate`:
 
 | Valor | Efeito |
 |---|---|
-| omitido ou `approve` | Aprova a cobrança (`status: approved`) |
-| `decline` | Recusa a cobrança (`status: declined`, `decline_reason: card_declined`, HTTP `201`) |
-| `delay` | Aguarda 3 s antes de aprovar (se o cliente cancelar a requisição no meio, a chave `in_progress` é liberada) |
+| omitido | Segue `fail_rate` e `latency_ms` globais |
+| `approve` | Força aprovação (`status: approved`), ignorando `fail_rate` |
+| `decline` | Força recusa (`status: declined`, `decline_reason: card_declined`, HTTP `201`), ignorando `fail_rate` |
+| `delay` | Aguarda `delay_ms` (padrão 3000 ms) antes de aprovar, ignorando `fail_rate` |
 
 ## Variáveis de ambiente
 
@@ -54,6 +68,13 @@ O corpo de `POST /charges` aceita o campo opcional `simulation` ([ADR-011](../ad
 |---|---|---|
 | `PORT` | `8080` | (padrão) |
 | `DATABASE_URL` | obrigatória | `postgres://payment_svc:${PAYMENT_DB_PASSWORD}@postgres:5432/ticketrush` |
+| `PAYMENT_FAIL_RATE` | `0` | `${PAYMENT_FAIL_RATE:-0}` |
+| `PAYMENT_LATENCY_MS` | `0` | `${PAYMENT_LATENCY_MS:-0}` |
+| `PAYMENT_ERROR_AFTER_CHARGE_RATE` | `0` | `${PAYMENT_ERROR_AFTER_CHARGE_RATE:-0}` |
+| `PAYMENT_DELAY_MS` | `3000` | (padrão) |
+| `EVALUATION_MODE` | `false` | `${EVALUATION_MODE:-false}` |
+
+Valores inválidos ou fora do intervalo nas variáveis `PAYMENT_*` impedem o serviço de subir. As rotas `/internal/evaluation/reset` e `/internal/evaluation/charges` só são registradas quando `EVALUATION_MODE=true` ([EVALUATION.md](../contracts/EVALUATION.md)).
 
 A senha `PAYMENT_DB_PASSWORD` fica no `.env` (modelo no `.env.example`) e é passada tanto ao container `postgres` (para o `init.sh` criar o usuário `payment_svc`) quanto ao `payment` via `DATABASE_URL`. Ao subir, o serviço abre o pool de conexões e cria as tabelas no schema `payment` se ainda não existirem.
 
@@ -68,7 +89,7 @@ Uma linha JSON por evento na saída padrão:
 
 ## Como testar
 
-Testes unitários (cobrem `/charges`, `/refunds`, idempotência, `simulation`, `/health` e `/metrics` com armazenamento em memória):
+Testes unitários (cobrem `/charges`, `/refunds`, idempotência, simulação global e por requisição, amostra de 1.000 cobranças com `fail_rate=0.2`, `error_after_charge_rate`, `/internal/simulation`, rotas de avaliação, `/health` e `/metrics` com armazenamento em memória):
 
 ```bash
 cd services/payment && go test -race ./...
@@ -100,6 +121,14 @@ docker run --rm --network ticket-rush_edge curlimages/curl:8.11.1 \
 
 docker run --rm --network ticket-rush_edge curlimages/curl:8.11.1 \
   -sS 'http://payment:8080/charges?order_id=7'
+
+docker run --rm --network ticket-rush_edge curlimages/curl:8.11.1 \
+  -sS -X PUT http://payment:8080/internal/simulation \
+  -H 'Content-Type: application/json' \
+  -d '{"fail_rate":0.2,"latency_ms":0,"error_after_charge_rate":0}'
+
+docker run --rm --network ticket-rush_edge curlimages/curl:8.11.1 \
+  -sS http://payment:8080/internal/simulation
 ```
 
 Conferir o isolamento do schema `payment` no PostgreSQL ([POSTGRES.md](../infra/POSTGRES.md)):
