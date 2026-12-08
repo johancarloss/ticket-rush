@@ -43,7 +43,7 @@ func uniqueID(t *testing.T, prefix string) string {
 
 func TestPGConcurrentChargesCreateSingleRow(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	key := uniqueID(t, "charge-key")
@@ -118,7 +118,7 @@ func TestPGConcurrentChargesCreateSingleRow(t *testing.T) {
 
 func TestPGConcurrentAndRepeatedRefundsCreateSingleRow(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	chargeRec := doRequest(mux, http.MethodPost, "/charges", uniqueID(t, "charge"), `{"order_id":"`+orderID+`","amount_cents":25000,"currency":"BRL"}`)
@@ -198,7 +198,7 @@ func TestPGConcurrentAndRepeatedRefundsCreateSingleRow(t *testing.T) {
 
 func TestPGIdempotencyKeyReusedWithDifferentBody(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil, nil), false)
 
 	key := uniqueID(t, "reuse-key")
 	orderID := uniqueID(t, "order")
@@ -215,7 +215,7 @@ func TestPGIdempotencyKeyReusedWithDifferentBody(t *testing.T) {
 
 func TestPGListChargesByOrderOldestToNewest(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil, nil), false)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil, nil), false)
 
 	orderID := uniqueID(t, "order")
 	r1 := doRequest(mux, http.MethodPost, "/charges", uniqueID(t, "c1"), `{"order_id":"`+orderID+`","amount_cents":10000,"currency":"BRL","simulation":"decline"}`)
@@ -245,7 +245,7 @@ func TestPGListChargesByOrderOldestToNewest(t *testing.T) {
 
 func TestPGEvaluationListAllChargesAndReset(t *testing.T) {
 	s := testPGStore(t)
-	mux := newMux(newMetrics(), newAPI(s, nil, nil), true)
+	mux := newMux(newMetrics(), newAPI(s, nil, nil, nil), true)
 
 	orderID := uniqueID(t, "eval-order")
 	chargeKey := uniqueID(t, "eval-charge")

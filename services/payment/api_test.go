@@ -198,8 +198,9 @@ func newTestMux(t *testing.T) (*http.ServeMux, *api, *memStore) {
 	t.Helper()
 	st := newMemStore()
 	sim := newSimulator(simulationConfig{DelayMS: 40})
-	a := newAPI(st, nil, sim)
-	return newMux(newMetrics(), a, false), a, st
+	m := newMetrics()
+	a := newAPI(st, nil, sim, m)
+	return newMux(m, a, false), a, st
 }
 
 func doRequest(mux *http.ServeMux, method, target, key, body string) *httptest.ResponseRecorder {

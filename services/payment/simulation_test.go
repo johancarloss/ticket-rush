@@ -304,7 +304,8 @@ func TestLatencyJitterBoundsAndRefundDelay(t *testing.T) {
 	st := newMemStore()
 	liveSim := newSimulator(simulationConfig{LatencyMS: 60})
 	liveSim.rng = func() float64 { return 0.5 } // deterministic 60ms
-	mux := newMux(newMetrics(), newAPI(st, nil, liveSim), false)
+	m := newMetrics()
+	mux := newMux(m, newAPI(st, nil, liveSim, m), false)
 
 	// Create a charge first with 0 latency.
 	liveSim.mu.Lock()
@@ -344,7 +345,8 @@ func TestLatencyJitterBoundsAndRefundDelay(t *testing.T) {
 
 func TestEvaluationRoutesGatedByEvaluationMode(t *testing.T) {
 	stDisabled := newMemStore()
-	muxDisabled := newMux(newMetrics(), newAPI(stDisabled, nil, nil), false)
+	mDisabled := newMetrics()
+	muxDisabled := newMux(mDisabled, newAPI(stDisabled, nil, nil, mDisabled), false)
 
 	if rec := doRequest(muxDisabled, http.MethodPost, "/internal/evaluation/reset", "", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for /internal/evaluation/reset when EVALUATION_MODE=false, got %d", rec.Code)
@@ -354,7 +356,8 @@ func TestEvaluationRoutesGatedByEvaluationMode(t *testing.T) {
 	}
 
 	stEnabled := newMemStore()
-	muxEnabled := newMux(newMetrics(), newAPI(stEnabled, nil, nil), true)
+	mEnabled := newMetrics()
+	muxEnabled := newMux(mEnabled, newAPI(stEnabled, nil, nil, mEnabled), true)
 
 	recEmpty := doRequest(muxEnabled, http.MethodGet, "/internal/evaluation/charges", "", "")
 	if recEmpty.Code != http.StatusOK {
