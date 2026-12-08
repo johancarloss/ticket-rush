@@ -160,13 +160,26 @@ services:
       timeout: 3s
       retries: 3
 
+  # Local SMTP sink for confirmation e-mails; web UI only on 127.0.0.1, SMTP only on the internal data network.
+  mailpit:
+    image: axllent/mailpit:v1.22.3
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8186}:8025"
+    networks:
+      - data
+
   # Consumes TicketIssued from Redis Streams (ADR-006). No Traefik labels: nobody outside the Compose networks calls it.
   notification:
     build: ./services/notification
     image: ticket-rush/notification:dev
     environment:
+      DATABASE_URL: postgres://notification_svc:${NOTIFICATION_DB_PASSWORD}@postgres:5432/ticketrush
       REDIS_ADDR: redis:6379
+      SMTP_ADDR: mailpit:1025
+      SMTP_FROM: no-reply@ticketrush.local
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
     networks:

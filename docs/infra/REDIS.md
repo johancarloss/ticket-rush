@@ -33,6 +33,9 @@ CONFIG GET appendonly                 # appendonly yes
 XINFO GROUPS tickets.issued           # consumer groups e mensagens pendentes
 XPENDING tickets.issued notification  # mensagens entregues e não confirmadas
 XLEN tickets.issued.dead              # quantas mensagens foram para a DLQ
+XRANGE tickets.issued.dead - +        # listar todas as mensagens na DLQ
 ```
+
+Cada entrada em `tickets.issued.dead` guarda cinco campos: `payload` (o JSON original), `source_id` (ID da mensagem em `tickets.issued`), `group` (`notification` ou `stats`), `attempts` (número de tentativas antes do descarte) e `error` (motivo da última falha).
 
 O Redis não tem porta publicada na máquina nem senha; ele só é alcançável pela rede interna `data`. Uma senha (`requirepass`) entra quando os serviços começarem a usá-lo.

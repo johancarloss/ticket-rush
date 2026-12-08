@@ -3,7 +3,7 @@
 ## Requisitos
 
 - Docker com o plugin Compose. Docker 25 ou mais recente.
-- Portas livres na máquina: `8180` (entrada HTTP), `8181` (painel do Traefik), `8182` (Grafana), `8183` (Prometheus), `8184` (Jaeger) e `8185` (console do Keycloak). Todas podem ser trocadas no `.env`.
+- Portas livres na máquina: `8180` (entrada HTTP), `8181` (painel do Traefik), `8182` (Grafana), `8183` (Prometheus), `8184` (Jaeger), `8185` (console do Keycloak) e `8186` (Mailpit). Todas podem ser trocadas no `.env`.
 
 ## Subir o sistema
 
@@ -30,6 +30,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(18))"
 | `http://127.0.0.1:8182/` | Grafana, com os painéis na pasta Ticket Rush. Login com `GRAFANA_ADMIN_USER` e `GRAFANA_ADMIN_PASSWORD` |
 | `http://127.0.0.1:8183/targets` | Prometheus, com o estado de cada serviço coletado |
 | `http://127.0.0.1:8184/` | Jaeger, para procurar traces |
+| `http://127.0.0.1:8186/` | Mailpit, com os e-mails de confirmação enviados pela Notificação. Só da própria máquina |
 
 ## Comandos do dia a dia
 
@@ -67,6 +68,7 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Segundo slot das Estatísticas (só durante um deploy, perfil `deploy`) | [DEPLOY.md](DEPLOY.md) |
 | Evaluation (só com `--profile evaluation`) | [kit-avaliacao/README.md](../../kit-avaliacao/README.md#rotas-de-teste) |
 | Notificação | [NOTIFICACAO.md](../services/NOTIFICACAO.md) |
+| Mailpit (SMTP local para a Notificação) | [NOTIFICACAO.md](../services/NOTIFICACAO.md#smtp-e-mailpit) |
 | Pagamento | [PAGAMENTO.md](../services/PAGAMENTO.md) |
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |
 
