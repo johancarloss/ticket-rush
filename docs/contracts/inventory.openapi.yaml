@@ -1,0 +1,818 @@
+openapi: 3.1.0
+
+info:
+  title: Ticket Rush - Inventário
+  version: 1.0.0
+  description: |
+    Inventário de eventos e assentos. O Postgres é a fonte da verdade sobre disponibilidade, holds e vendas;
+    o Redis é apenas cache de leitura (ADR-004). Uma reserva vence sem depender de timer: um hold vencido
+    aparece como `available` na leitura e pode ser substituído pelo próximo `UPDATE` condicional.
+
+    **Entrada e autenticação.** As rotas `/api/events*` são públicas e não passam pelo Guard. A criação de
+    eventos usa `buyer-auth@file`, exige o papel `organizer` em `X-User-Roles` e é feita pelo organizador.
+    Todas as rotas em `/internal/` só são alcançáveis pela rede interna do Compose; o Checkout é seu único
+    chamador de negócio. As rotas em `/internal/evaluation/` só existem quando `EVALUATION_MODE=true`.
+
+    **Formato comum de erro.** Todo erro HTTP do Inventário usa `components/schemas/Error`, com o código
+    estável em `error`, uma explicação humana em `message` e `seat_ids` opcional para erros em assentos.
+
+    **Idempotência das mudanças de estado.** O `UPDATE` condicional torna retries seguros (ADR-001 e
+    ADR-004). Repetir uma operação que já deu certo devolve sucesso, inclusive vender um assento que já
+    está vendido para o mesmo comprador/pedido.
+
+servers:
+  - url: http://inventory:8080
+    description: Rede interna do Compose
+  - url: http://localhost:8180
+    description: Traefik no Compose para rotas públicas
+
+security: []
+
+tags:
+  - name: public
+    description: Rotas públicas de consulta, sem login e sem passagem pelo Guard.
+  - name: organizer
+    description: Rotas de gerenciamento exigidas do papel organizer.
+  - name: internal
+    description: Operações de hold chamadas pelo Checkout pela rede interna.
+  - name: test
+    description: Operações exclusivamente do perfil de avaliação.
+
+paths:
+  /api/events:
+    get:
+      tags: [public]
+      operationId: listEvents
+      summary: Listar eventos públicos
+      description: Lista os eventos disponíveis. Esta rota não exige autenticação.
+      responses:
+        '200':
+          description: Eventos encontrados.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventList'
+              example:
+                events:
+                  - event_id: E1
+                    name: Festival de Verão
+                    venue_id: ARENA
+                    starts_at: '2026-12-12T23:00:00Z'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    post:
+      tags: [organizer]
+      operationId: createEvent
+      summary: Criar evento com seus assentos
+      description: |
+        Cria ou substitui os dados de um evento e os assentos do seu local. Requer papel `organizer`
+        repassado pelo Guard em `X-User-Roles`. Esta forma agrupa setores e assentos para corresponder ao
+        modelo usado pela carga do kit.
+      security:
+        - keycloak: []
+      parameters:
+        - $ref: '#/components/parameters/UserRoles'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEventRequest'
+            example:
+              event_id: E1
+              name: Festival de Verão
+              venue_id: ARENA
+              starts_at: '2026-12-12T23:00:00Z'
+              sectors:
+                - sector: A
+                  price_cents: 45000
+                  seat_ids:
+                    - ARENA-A-01-001
+                    - ARENA-A-01-002
+      responses:
+        '201':
+          description: Evento criado com seus assentos.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Token ausente ou inválido; resposta do Guard.
+        '403':
+          description: Usuário autenticado sem papel `organizer`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: forbidden
+                message: only organizers can create events
+        '409':
+          description: Já existe um evento com o mesmo ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: event_already_exists
+                message: event E1 already exists
+        '429':
+          description: Limite de requisições por conta do Guard.
+        '503':
+          description: Guard indisponível; requisição não é admitida (ADR-012).
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/events/{id}:
+    get:
+      tags: [public]
+      operationId: getEvent
+      summary: Consultar um evento público
+      parameters:
+        - $ref: '#/components/parameters/EventId'
+      responses:
+        '200':
+          description: Dados do evento.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+        '404':
+          $ref: '#/components/responses/EventNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/events/{event_id}/seats:
+    get:
+      tags: [public]
+      operationId: listEventSeats
+      summary: Listar assentos de um setor
+      description: |
+        Lista assentos do setor informado. O resultado usa apenas `available`, `held` ou `sold`;
+        um hold vencido é contado como `available` mesmo sem job de limpeza.
+      parameters:
+        - $ref: '#/components/parameters/EventIdPath'
+        - name: sector
+          in: query
+          required: true
+          description: Identificador do setor no evento.
+          schema:
+            type: string
+            minLength: 1
+          example: A
+      responses:
+        '200':
+          description: Lista de assentos do setor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeatList'
+              example:
+                seats:
+                  - seat_id: ARENA-A-01-001
+                    status: available
+                  - seat_id: ARENA-A-01-002
+                    status: held
+                  - seat_id: ARENA-A-01-003
+                    status: sold
+        '404':
+          $ref: '#/components/responses/EventOrSectorNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/holds:
+    post:
+      tags: [internal]
+      operationId: holdSeats
+      summary: Segurar uma lista de assentos
+      description: |
+        Segura todos os assentos em uma operação lógica para o comprador. Nenhum assento é segurado se
+        qualquer assento da lista estiver indisponível ou já vendido. O hold usa o TTL configurado
+        (`HOLD_TTL_SECONDS`, por padrão 300, e sobrescrito pelo perfil de teste).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HoldRequest'
+            example:
+              event_id: E1
+              buyer_id: '42'
+              seat_ids:
+                - ARENA-A-01-001
+                - ARENA-A-01-002
+      responses:
+        '200':
+          description: Assentos segurados ou repetição da chamada já concluída.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HoldResult'
+              example:
+                event_id: E1
+                buyer_id: '42'
+                seats:
+                  - seat_id: ARENA-A-01-001
+                    price_cents: 45000
+                  - seat_id: ARENA-A-01-002
+                    price_cents: 45000
+        '409':
+          $ref: '#/components/responses/SeatConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/holds/renew:
+    post:
+      tags: [internal]
+      operationId: renewSeatsHold
+      summary: Renovar o hold de uma lista de assentos
+      description: |
+        Renova o hold somente quando todos os assentos continuam com `held_by` igual ao comprador. Repetir
+        uma renovação já concluída retorna sucesso; assentos vendidos retornam conflito.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuyerSeatRequest'
+            example:
+              event_id: E1
+              buyer_id: '42'
+              seat_ids:
+                - ARENA-A-01-001
+      responses:
+        '200':
+          description: Hold renovado ou chamada repetida já concluída.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HoldResult'
+        '409':
+          $ref: '#/components/responses/SeatConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/holds/sell:
+    post:
+      tags: [internal]
+      operationId: sellSeats
+      summary: Vender uma lista de assentos
+      description: |
+        Marca os assentos como vendidos somente quando todos pertencem ao mesmo comprador e continuam no
+        estado `held`. Repetir uma venda já concluída para o mesmo comprador retorna sucesso.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuyerSeatRequest'
+            example:
+              event_id: E1
+              buyer_id: '42'
+              seat_ids:
+                - ARENA-A-01-001
+                - ARENA-A-01-002
+      responses:
+        '200':
+          description: Assentos vendidos ou repetição da venda já concluída.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoldSeatList'
+        '409':
+          $ref: '#/components/responses/SeatConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/holds/release:
+    post:
+      tags: [internal]
+      operationId: releaseSeats
+      summary: Liberar uma lista de holds
+      description: |
+        Libera cada assento no estado `held` pertencente ao comprador. Operação compensatória usada após
+        recusa de pagamento ou cancelamento. Repetir a liberação já concluída retorna sucesso.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuyerSeatRequest'
+            example:
+              event_id: E1
+              buyer_id: '42'
+              seat_ids:
+                - ARENA-A-01-001
+                - ARENA-A-01-002
+      responses:
+        '200':
+          description: Holds liberados ou repetição já concluída.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleasedSeatList'
+        '409':
+          $ref: '#/components/responses/SeatConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/evaluation/reset:
+    post:
+      tags: [test]
+      operationId: resetEvaluationInventory
+      summary: Apagar holds e vendas no perfil de teste
+      description: |
+        Só registrado com `EVALUATION_MODE=true`. Faz todos os assentos carregados voltarem a `available`.
+        Os eventos, locais e assentos permanecem; uma carga seguinte substitui esses dados.
+      responses:
+        '204':
+          description: Estado de holds e vendas removido.
+        '404':
+          description: Rota inexistente fora do perfil de teste.
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/evaluation/load:
+    post:
+      tags: [test]
+      operationId: loadEvaluationInventory
+      summary: Substituir dados do kit em lote
+      description: |
+        Só registrado com `EVALUATION_MODE=true`. Substitui locais, setores, assentos e eventos pelo corpo,
+        em uma carga em lote, e configura `hold_ttl_seconds` (no kit real: 20 segundos). Esta rota é a
+        única configuração de TTL usada pelo kit; não há alteração em produção.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationLoadRequest'
+            example:
+              hold_ttl_seconds: 20
+              venues:
+                - venue_id: ARENA
+                  name: Arena Multiuso
+                  sectors:
+                    - sector: A
+                      price_cents: 45000
+                      seat_ids:
+                        - ARENA-A-01-001
+                        - ARENA-A-01-002
+              events:
+                - event_id: E1
+                  name: Festival de Verão
+                  venue_id: ARENA
+                  starts_at: '2026-12-12T23:00:00Z'
+      responses:
+        '204':
+          description: Dados substituídos e TTL configurado.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Rota inexistente fora do perfil de teste.
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/evaluation/events/{event_id}/sold-seats:
+    get:
+      tags: [test]
+      operationId: listEvaluationSoldSeats
+      summary: Listar assentos vendidos de um evento no perfil de teste
+      description: |
+        Só registrado com `EVALUATION_MODE=true`. Retorna os assentos efetivamente vendidos pelo evento,
+        usada pelo serviço de avaliação para montar o estado final do kit.
+      parameters:
+        - $ref: '#/components/parameters/EventIdPath'
+      responses:
+        '200':
+          description: Assentos vendidos do evento.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoldSeatList'
+              example:
+                seats:
+                  - seat_id: ARENA-A-01-001
+                    buyer_id: U000123
+        '404':
+          description: Rota inexistente fora do perfil de teste ou evento não encontrado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                routeDisabled:
+                  value:
+                    error: not_found
+                    message: route not available
+                eventNotFound:
+                  value:
+                    error: event_not_found
+                    message: event E1 not found
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health:
+    get:
+      tags: [internal]
+      operationId: health
+      summary: Healthcheck do Docker
+      description: Healthcheck interno do Docker; não passa pelo Traefik.
+      security: []
+      servers:
+        - url: http://inventory:8080
+      responses:
+        '200':
+          description: Serviço disponível.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+
+components:
+  securitySchemes:
+    keycloak:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token emitido pelo realm `ticket-rush`; o Guard valida o token e repassa o papel.
+
+  parameters:
+    UserRoles:
+      name: X-User-Roles
+      in: header
+      required: true
+      description: Papel repassado pelo Guard depois da autenticação; a rota exige `organizer`.
+      schema:
+        type: string
+        example: organizer
+    EventId:
+      name: id
+      in: path
+      required: true
+      description: ID do evento.
+      schema:
+        type: string
+        minLength: 1
+      example: E1
+    EventIdPath:
+      name: event_id
+      in: path
+      required: true
+      description: ID do evento.
+      schema:
+        type: string
+        minLength: 1
+      example: E1
+
+  headers:
+    IdempotentReplayed:
+      description: '`true` quando a operação já estava concluída e esta resposta é a repetição segura.'
+      schema:
+        type: string
+        enum: ['true']
+
+  responses:
+    BadRequest:
+      description: Corpo JSON inválido ou campos obrigatórios inválidos.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: invalid_request
+            message: seat_ids must contain at least one seat
+    EventNotFound:
+      description: Evento não encontrado.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: event_not_found
+            message: event E1 not found
+    EventOrSectorNotFound:
+      description: Evento ou setor não encontrado.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            event:
+              value:
+                error: event_not_found
+                message: event E1 not found
+            sector:
+              value:
+                error: sector_not_found
+                message: sector A not found for event E1
+    SeatConflict:
+      description: |
+        Conflito de estado do assento. Os códigos distinguem assento indisponível, hold pertencente a outro
+        comprador e assento já vendido. O `seat_ids` lista os assentos envolvidos.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unavailable:
+              value:
+                error: seat_unavailable
+                message: one or more seats are unavailable
+                seat_ids:
+                  - ARENA-A-01-001
+            heldByOther:
+              value:
+                error: hold_owned_by_other
+                message: hold belongs to another buyer
+                seat_ids:
+                  - ARENA-A-01-001
+            alreadySold:
+              value:
+                error: seat_already_sold
+                message: seat was already sold
+                seat_ids:
+                  - ARENA-A-01-001
+    InternalError:
+      description: Falha interna ao ler ou atualizar o estado do Inventário.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal_error
+            message: could not access inventory
+
+  schemas:
+    Event:
+      type: object
+      required: [event_id, name, venue_id, starts_at]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        venue_id:
+          type: string
+          minLength: 1
+        starts_at:
+          type: string
+          format: date-time
+
+    EventList:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+
+    CreateEventRequest:
+      type: object
+      additionalProperties: false
+      required: [event_id, name, venue_id, starts_at, sectors]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        venue_id:
+          type: string
+          minLength: 1
+        starts_at:
+          type: string
+          format: date-time
+        sectors:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SectorLoad'
+
+    SectorLoad:
+      type: object
+      additionalProperties: false
+      required: [sector, price_cents, seat_ids]
+      properties:
+        sector:
+          type: string
+          minLength: 1
+        price_cents:
+          type: integer
+          format: int64
+          minimum: 1
+        seat_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+
+    Seat:
+      type: object
+      required: [seat_id, status]
+      properties:
+        seat_id:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum: [available, held, sold]
+
+    SeatList:
+      type: object
+      required: [seats]
+      properties:
+        seats:
+          type: array
+          items:
+            $ref: '#/components/schemas/Seat'
+
+    HoldRequest:
+      type: object
+      additionalProperties: false
+      required: [event_id, buyer_id, seat_ids]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        buyer_id:
+          type: string
+          minLength: 1
+          description: ID do comprador conferido pelo Guard; no perfil de teste pode vir do corpo do pedido.
+        seat_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+
+    BuyerSeatRequest:
+      type: object
+      additionalProperties: false
+      required: [event_id, buyer_id, seat_ids]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        buyer_id:
+          type: string
+          minLength: 1
+        seat_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+
+    HoldSeatPrice:
+      type: object
+      required: [seat_id, price_cents]
+      properties:
+        seat_id:
+          type: string
+        price_cents:
+          type: integer
+          format: int64
+          minimum: 1
+
+    HoldResult:
+      type: object
+      required: [event_id, buyer_id, seats]
+      properties:
+        event_id:
+          type: string
+        buyer_id:
+          type: string
+        seats:
+          type: array
+          items:
+            $ref: '#/components/schemas/HoldSeatPrice'
+
+    SoldSeat:
+      type: object
+      required: [seat_id, buyer_id]
+      properties:
+        seat_id:
+          type: string
+        buyer_id:
+          type: string
+        sold_at:
+          type: string
+          format: date-time
+
+    SoldSeatList:
+      type: object
+      required: [seats]
+      properties:
+        seats:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoldSeat'
+
+    ReleasedSeatList:
+      type: object
+      required: [seat_ids]
+      properties:
+        seat_ids:
+          type: array
+          items:
+            type: string
+
+    VenueLoad:
+      type: object
+      additionalProperties: false
+      required: [venue_id, name, sectors]
+      properties:
+        venue_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        sectors:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SectorLoad'
+
+    EventLoad:
+      type: object
+      additionalProperties: false
+      required: [event_id, name, venue_id, starts_at]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        venue_id:
+          type: string
+          minLength: 1
+        starts_at:
+          type: string
+          format: date-time
+
+    EvaluationLoadRequest:
+      type: object
+      additionalProperties: false
+      required: [hold_ttl_seconds, venues, events]
+      properties:
+        hold_ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: TTL dos holds configurado pelo kit; a carga real usa 20 segundos.
+        venues:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/VenueLoad'
+        events:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/EventLoad'
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum:
+            - invalid_request
+            - unauthenticated
+            - forbidden
+            - event_not_found
+            - event_already_exists
+            - sector_not_found
+            - seat_unavailable
+            - hold_owned_by_other
+            - seat_already_sold
+            - not_found
+            - internal_error
+        message:
+          type: string
+          description: Explicação humana; pode mudar sem alterar o contrato.
+        seat_ids:
+          type: array
+          description: Assentos envolvidos em conflitos de estado.
+          items:
+            type: string
