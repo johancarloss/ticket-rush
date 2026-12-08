@@ -177,6 +177,8 @@ services:
       REDIS_ADDR: redis:6379
       SMTP_ADDR: mailpit:1025
       SMTP_FROM: no-reply@ticketrush.local
+      OTEL_SERVICE_NAME: notification
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:
       postgres:
         condition: service_healthy
@@ -200,6 +202,8 @@ services:
       PAYMENT_LATENCY_MS: ${PAYMENT_LATENCY_MS:-0}
       PAYMENT_ERROR_AFTER_CHARGE_RATE: ${PAYMENT_ERROR_AFTER_CHARGE_RATE:-0}
       EVALUATION_MODE: ${EVALUATION_MODE:-false}
+      OTEL_SERVICE_NAME: payment
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:
       postgres:
         condition: service_healthy
@@ -259,6 +263,8 @@ services:
     environment:
       DATABASE_URL: postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush
       REDIS_ADDR: redis:6379
+      OTEL_SERVICE_NAME: stats
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:
       postgres:
         condition: service_healthy
@@ -291,6 +297,8 @@ services:
     environment:
       DATABASE_URL: postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush
       REDIS_ADDR: redis:6379
+      OTEL_SERVICE_NAME: stats
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:
       postgres:
         condition: service_healthy
