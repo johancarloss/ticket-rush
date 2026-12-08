@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -32,6 +33,13 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	shutdownTracing, err := setupTracing(context.Background())
+	if err != nil {
+		logger.Error("tracing setup failed", "error", err)
+		os.Exit(1)
+	}
+	telemetry := newMetrics()
 
 	pool, err := pgxpool.New(context.Background(), mustEnv("DATABASE_URL"))
 	if err != nil {
@@ -59,11 +67,12 @@ func main() {
 		logger.Error("hostname unavailable", "error", err)
 		os.Exit(1)
 	}
-	tickets := newConsumer(redisClient, ticketsStream, notificationGroup, consumerName, notifyTicketIssued(logger, st, mail), st.ping, logger)
+	tickets := newConsumer(redisClient, ticketsStream, notificationGroup, consumerName, notifyTicketIssued(logger, st, mail, telemetry), st.ping, logger)
+	tickets.metrics = telemetry
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", handleHealth)
-	mux.Handle("GET /metrics", newMetrics().handler())
+	mux.Handle("GET /metrics", telemetry.handler())
 
 	server := &http.Server{
 		Addr:              ":" + port,
@@ -96,10 +105,13 @@ func main() {
 		logger.Error("shutdown failed", "error", err)
 	}
 	<-consumed
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Error("tracing shutdown failed", "error", err)
+	}
 	logger.Info("notification stopped")
 }
 
-func notifyTicketIssued(logger *slog.Logger, st notificationStore, mail mailer) handler {
+func notifyTicketIssued(logger *slog.Logger, st notificationStore, mail mailer, m *metrics) handler {
 	return func(ctx context.Context, message redis.XMessage) error {
 		payload, _ := message.Values["payload"].(string)
 		event, err := parseTicketIssued(payload)
@@ -107,11 +119,19 @@ func notifyTicketIssued(logger *slog.Logger, st notificationStore, mail mailer) 
 			return err
 		}
 
+		ctx, span := startEventSpan(ctx, event.Traceparent)
+		defer span.End()
+
+		m.observeEventLag(event.OccurredAt)
+
 		claimed, err := st.claimOrder(ctx, event.OrderID, event.Event.ID)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return err
 		}
 		if !claimed {
+			m.recordMessage("duplicate")
 			logger.Info("repeated order ignored",
 				"message_id", message.ID,
 				"order_id", event.OrderID,
@@ -122,9 +142,12 @@ func notifyTicketIssued(logger *slog.Logger, st notificationStore, mail mailer) 
 
 		if err := mail.send(ctx, event); err != nil {
 			_ = st.releaseOrder(context.WithoutCancel(ctx), event.OrderID)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return err
 		}
 
+		m.recordMessage("processed")
 		logger.Info("confirmation email sent",
 			"message_id", message.ID,
 			"event_message_id", event.MessageID,

@@ -214,7 +214,7 @@ func TestDuplicateTicketIssuedSendsOneEmail(t *testing.T) {
 	st := newFakeStore()
 	mail := &fakeMailer{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail), st.ping))
+	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail, nil), st.ping))
 
 	publish(t, client, validPayload)
 	publish(t, client, validPayload)
@@ -234,7 +234,7 @@ func TestTransientSMTPFailureReleasesClaimAndSucceedsOnRetry(t *testing.T) {
 	st := newFakeStore()
 	mail := &fakeMailer{failLeft: 1, failErr: errors.New("temporary smtp failure")}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail), st.ping))
+	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail, nil), st.ping))
 
 	publish(t, client, validPayload)
 
@@ -253,7 +253,7 @@ func TestSMTPDownMovesMessageToDeadLetterAfterThreeAttempts(t *testing.T) {
 	st := newFakeStore()
 	mail := &fakeMailer{failLeft: -1, failErr: errors.New("dial tcp mailpit:1025: connection refused")}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail), st.ping))
+	start(t, fastConsumer(client, "replica-1", notifyTicketIssued(logger, st, mail, nil), st.ping))
 
 	sourceID := publish(t, client, validPayload)
 

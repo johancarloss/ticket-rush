@@ -22,6 +22,7 @@ type consumer struct {
 	handle      handler
 	ready       func(context.Context) error
 	logger      *slog.Logger
+	metrics     *metrics
 	maxAttempts int64
 	minIdle     time.Duration
 	block       time.Duration
@@ -178,6 +179,7 @@ func (c *consumer) process(ctx context.Context, message redis.XMessage, attempt 
 		c.deadLetter(ctx, message, attempt, err)
 		return
 	}
+	c.metrics.recordMessage("failed")
 	c.logger.Warn("message failed, will retry", "message_id", message.ID, "attempt", attempt, "error", err.Error())
 }
 
@@ -198,6 +200,7 @@ func (c *consumer) deadLetter(ctx context.Context, message redis.XMessage, attem
 		c.logger.Error("dead-letter failed", "message_id", message.ID, "error", err.Error())
 		return
 	}
+	c.metrics.recordMessage("dlq")
 	c.logger.Error("message sent to dead-letter stream", "message_id", message.ID, "dead_stream", c.deadStream,
 		"attempts", attempts, "error", cause.Error())
 }
