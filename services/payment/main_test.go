@@ -8,7 +8,7 @@ import (
 )
 
 func TestHealthEndpoint(t *testing.T) {
-	mux := newMux(newMetrics(), nil)
+	mux := newMux(newMetrics(), nil, false)
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 
@@ -26,7 +26,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestMetricsEndpoint(t *testing.T) {
-	mux := newMux(newMetrics(), nil)
+	mux := newMux(newMetrics(), nil, false)
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
 
@@ -41,7 +41,7 @@ func TestMetricsEndpoint(t *testing.T) {
 }
 
 func TestHealthcheckURL(t *testing.T) {
-	okServer := httptest.NewServer(newMux(newMetrics(), nil))
+	okServer := httptest.NewServer(newMux(newMetrics(), nil, false))
 	defer okServer.Close()
 
 	if code := healthcheckURL(okServer.URL + "/health"); code != 0 {

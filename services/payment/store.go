@@ -74,7 +74,9 @@ type paymentStore interface {
 	completeCharge(ctx context.Context, key string, c charge, responseBody []byte) (charge, error)
 	completeRefund(ctx context.Context, key, chargeID, refundID string) (refund, error)
 	listChargesByOrder(ctx context.Context, orderID string) ([]charge, error)
+	listAllCharges(ctx context.Context) ([]charge, error)
 	getCharge(ctx context.Context, chargeID string) (charge, error)
+	resetEvaluationData(ctx context.Context) error
 }
 
 type pgStore struct {
@@ -291,7 +293,22 @@ func (s *pgStore) listChargesByOrder(ctx context.Context, orderID string) ([]cha
 		return nil, err
 	}
 	defer rows.Close()
+	return scanCharges(rows)
+}
 
+func (s *pgStore) listAllCharges(ctx context.Context) ([]charge, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, order_id, amount_cents, currency, status, decline_reason, created_at, refunded_at
+		 FROM charges
+		 ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanCharges(rows)
+}
+
+func scanCharges(rows pgx.Rows) ([]charge, error) {
 	items := []charge{}
 	for rows.Next() {
 		var c charge
@@ -309,6 +326,13 @@ func (s *pgStore) listChargesByOrder(ctx context.Context, orderID string) ([]cha
 		return nil, err
 	}
 	return items, nil
+}
+
+func (s *pgStore) resetEvaluationData(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `TRUNCATE refunds, charges, idempotency_keys`)
+		return err
+	})
 }
 
 func (s *pgStore) getCharge(ctx context.Context, chargeID string) (charge, error) {

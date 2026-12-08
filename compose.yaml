@@ -196,6 +196,10 @@ services:
     image: ticket-rush/payment:dev
     environment:
       DATABASE_URL: postgres://payment_svc:${PAYMENT_DB_PASSWORD}@postgres:5432/ticketrush
+      PAYMENT_FAIL_RATE: ${PAYMENT_FAIL_RATE:-0}
+      PAYMENT_LATENCY_MS: ${PAYMENT_LATENCY_MS:-0}
+      PAYMENT_ERROR_AFTER_CHARGE_RATE: ${PAYMENT_ERROR_AFTER_CHARGE_RATE:-0}
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
     depends_on:
       postgres:
         condition: service_healthy
