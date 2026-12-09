@@ -47,7 +47,7 @@ E um job no [`infra/prometheus/prometheus.yml`](../../infra/prometheus/prometheu
 
 ## TypeScript (Node.js)
 
-Bibliotecas: [`prom-client`](https://github.com/siimon/prom-client) para as métricas e o SDK do OpenTelemetry com as instrumentações automáticas, que já cobrem HTTP de entrada e saída, `pg` e `ioredis`. Fixe as versões exatas no `package.json`, respeitando as duas semanas de espera.
+Bibliotecas: [`prom-client`](https://github.com/siimon/prom-client) para as métricas e o SDK do OpenTelemetry. O Inventário ([`tracing.ts`](../../services/inventory/src/tracing.ts)) registra só as instrumentações que usa (`instrumentation-http`, `-pg`, `-ioredis`) em vez do pacote `auto-instrumentations-node`, que traz os detectores de nuvem do Google e com eles uma vulnerabilidade crítica no `npm audit`. O exemplo abaixo usa o pacote automático pela simplicidade; prefira o caminho do Inventário. Fixe as versões exatas no `package.json`, respeitando as duas semanas de espera (`npm install --save-exact --before=<data>` garante isso também nas dependências indiretas).
 
 ```bash
 npm install --save-exact prom-client @opentelemetry/sdk-node @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-trace-otlp-http
