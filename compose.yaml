@@ -317,6 +317,37 @@ services:
       - traefik.enable=true
       - traefik.http.services.stats-green.loadbalancer.server.port=8080
 
+  inventory:
+    build: ./services/inventory
+    image: ticket-rush/inventory:dev
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://inventory_svc:${INVENTORY_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_URL: ${INVENTORY_REDIS_URL:-redis://redis:6379}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.inventory-public.rule=PathPrefix(`/api/events`) && Method(`GET`)
+      - traefik.http.routers.inventory-public.entrypoints=web
+      - traefik.http.routers.inventory-public.service=inventory
+      - traefik.http.routers.inventory-organizer.rule=Path(`/api/events`) && Method(`POST`)
+      - traefik.http.routers.inventory-organizer.entrypoints=web
+      - traefik.http.routers.inventory-organizer.middlewares=buyer-auth@file
+      - traefik.http.routers.inventory-organizer.service=inventory
+      - traefik.http.services.inventory.loadbalancer.server.port=8080
+
   # Observability (ADR-010). The three panels are published only on 127.0.0.1, like the Traefik dashboard.
   prometheus:
     image: prom/prometheus:v3.15.1
