@@ -71,5 +71,6 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Mailpit (SMTP local para a Notificação) | [NOTIFICACAO.md](../services/NOTIFICACAO.md#smtp-e-mailpit) |
 | Pagamento | [PAGAMENTO.md](../services/PAGAMENTO.md) |
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |
+| Inventário | [INVENTARIO.md](../services/INVENTARIO.md) |
 
-Os outros serviços da aplicação (Inventário, Checkout) ainda não estão no Compose; cada um entra com o próprio esqueleto.
+O Checkout ainda não está no Compose; entra com o próprio esqueleto.
