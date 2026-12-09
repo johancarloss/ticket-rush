@@ -80,6 +80,15 @@ jobs:
       path: services/stats
       image: stats
 
+  inventory:
+    name: Inventory (TypeScript)
+    needs: changes
+    if: contains(needs.changes.outputs.services, ' inventory ')
+    uses: ./.github/workflows/ts-service.yml
+    with:
+      path: services/inventory
+      image: inventory
+
   compose:
     name: Compose
     runs-on: ubuntu-latest

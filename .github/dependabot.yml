@@ -82,6 +82,24 @@ updates:
     commit-message:
       prefix: "chore(stats)"
 
+  - package-ecosystem: npm
+    directory: /services/inventory
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(inventory)"
+
+  - package-ecosystem: docker
+    directory: /services/inventory
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(inventory)"
+
   - package-ecosystem: gomod
     directory: /services/evaluation
     schedule:
