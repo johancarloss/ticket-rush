@@ -1,66 +1,111 @@
 # Inventário
 
-O Inventário é o serviço TypeScript que será dono dos eventos e do estado dos assentos. Este primeiro esqueleto
-fornece o processo HTTP, a conectividade com PostgreSQL e Redis e a aplicação de migrações; a criação de eventos,
-assentos e a lógica de holds ficam para as issues seguintes.
+O Inventário é o serviço TypeScript dono dos eventos, locais, setores e assentos. O PostgreSQL no schema
+`inventory` é a fonte da verdade do estado dos assentos. O Redis permanece reservado ao cache de leitura da issue
+#25; a leitura implementada aqui consulta o PostgreSQL diretamente.
 
 Código em [`services/inventory/`](../../services/inventory/) e contrato em
 [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml).
 
-## Inicialização e dependências
+## Modelo de dados
 
-O processo usa `PORT` (padrão `8080`), `DATABASE_URL` e `REDIS_URL`. Antes de abrir a porta, verifica o Postgres
-e o Redis e aplica as migrações pendentes com `node-pg-migrate`. Isso segue os serviços existentes, que preparam
-suas tabelas antes de aceitar requisições.
+A migração `1733740000000_create-events-and-seats.js` cria:
 
-O usuário da conexão é `inventory_svc`; sua senha vem de `INVENTORY_DB_PASSWORD`. A instância Postgres já define
-`search_path=inventory`. O histórico de migrações é `inventory.pgmigrations`: a configuração usa explicitamente
-`schema` e `migrationsSchema` iguais a `inventory`, desativa a criação de ambos os schemas e espera o advisory
-lock do migrador quando outra réplica estiver inicializando. O diretório `migrations/` está pronto para as
-próximas mudanças; este esqueleto não cria tabelas de negócio.
+| Tabela | Colunas e integridade |
+|---|---|
+| `venues` | `venue_id TEXT PRIMARY KEY`, `name TEXT NOT NULL`; na criação de evento, o payload não traz nome do local, então `name` recebe o próprio `venue_id` |
+| `sectors` | `venue_id TEXT`, `sector TEXT`, `price_cents BIGINT NOT NULL CHECK (price_cents >= 0)`. PK `(venue_id, sector)` e FK para `venues` |
+| `events` | `event_id TEXT PRIMARY KEY`, `name TEXT NOT NULL`, `venue_id TEXT NOT NULL`, `starts_at TIMESTAMPTZ NOT NULL`. FK para `venues`; `UNIQUE (event_id, venue_id)` para a FK composta de assentos |
+| `seats` | `event_id`, `venue_id`, `seat_id`, `sector`, `row_label`, `seat_number INTEGER`, `price_cents BIGINT`, `status`, `held_by`, `hold_until TIMESTAMPTZ`, `sold_to`. PK `(event_id, seat_id)`; FKs compostas para `(event_id, venue_id)` em `events` e `(venue_id, sector)` em `sectors`; assento, fila e preço não podem ser negativos |
+
+O status aceita `available`, `held` ou `sold`. Um `CHECK` exige que `held` tenha `held_by` e `hold_until`, que
+`sold` tenha `sold_to`, e que os demais campos de titularidade estejam vazios nos estados incompatíveis. O preço
+do setor é copiado para cada assento no momento da criação; assim, o preço do assento naquele evento não muda
+quando o preço cadastrado do setor for atualizado.
+
+O índice `seats_event_sector_map_idx (event_id, sector, row_label, seat_number)` atende ao mapa por evento e
+setor, já ordenado por fila e número. A PK `(event_id, seat_id)` atende ao acesso do `UPDATE` condicional da #24;
+não há índice redundante de reserva.
+
+## Formato do ID do assento
+
+O serviço extrai os componentes da direita, no padrão `LOCAL-SETOR-FILA-NÚMERO`. Por exemplo,
+`ARENA-A-01-001` resulta em local `ARENA`, setor `A`, fila `01` e número `1`. Isso também funciona com nomes de
+local que contenham hífens: os três últimos trechos continuam sendo setor, fila e número. Fila e número devem
+ser numéricos; IDs que não permitem a extração, ou cujo local/setor não correspondem ao payload, recebem `400`.
+
+O `carga.json` do kit, no commit fixado pelo projeto, usa esse formato: 4 locais, 13 setores e 21.450 IDs. Os
+setores Arena têm 25 filas de 100; os do Teatro, Clube e VIP também codificam fila e assento nos dois trechos
+numéricos finais.
 
 ## Rotas
 
-| Rota | Resposta neste esqueleto |
+| Rota | Comportamento |
 |---|---|
 | `GET /health` | `200 {"status":"ok"}` |
-| `GET /api/events` | `200 {"events":[]}` |
-| `GET /api/events/{id}` | `404 event_not_found` até a criação de eventos |
-| `GET /api/events/{event_id}/seats` | `200 {"seats":[]}` |
-| `POST /api/events` | `501` até a issue #23 |
-| `/internal/...` | Não implementadas neste esqueleto |
+| `GET /api/events` | Lista os eventos do PostgreSQL |
+| `GET /api/events/{id}` | Consulta evento; `404 event_not_found` se não existir |
+| `GET /api/events/{event_id}/seats?sector={setor}` | Lista `seat_id` e `status`; `404` para evento ou setor inexistente |
+| `POST /api/events` | Exige papel `organizer` em `X-User-Roles`; cria local/setores, evento e assentos numa transação |
+| `POST /internal/evaluation/load` | Em uma transação, substitui todos os locais, setores, eventos e assentos pelo corpo da carga e configura `hold_ttl_seconds`; somente com `EVALUATION_MODE=true`, caso contrário responde `404` |
 
-O Compose publica pelo Traefik somente as rotas públicas/externas do contrato. A consulta pública não usa Guard;
-`POST /api/events` passa por `buyer-auth@file`. Nenhuma rota `/internal/...`, `/health` ou `/metrics` recebe
-label do Traefik. Métricas e traces ficam para a issue #26.
+O `POST /api/events` espera o formato de `CreateEventRequest` no contrato. O Guard/Traefik autentica a chamada;
+o serviço confere os papéis separando `X-User-Roles` por vírgula, removendo espaços e comparando exatamente com
+`organizer`. Um comprador ou uma chamada sem o papel recebe `403`.
 
-## Deploy
+O mapa não altera o estado persistido: um assento `held` com `hold_until <= now()` é retornado como `available`;
+um hold ainda vigente continua `held`. Não há job de expiração, e a corretude da reserva da #24 não depende de
+essa leitura.
 
-Esta issue inclui somente o slot azul. O slot verde fica pendente: `scripts/deploy.sh` ainda espera um router
-único chamado `inventory`, enquanto o contrato exige routers separados para consulta pública e criação autenticada.
-O script de deploy não foi alterado.
+O carregamento interno usa inserts multi-row em lotes de 500 assentos, dentro de uma transação. Não faz um
+insert por assento e não usa `COPY`. Cada carga substitui o inventário anterior por completo, inclusive
+removendo eventos e assentos que não constem no corpo, e reinicializa os assentos para `available`. A carga do
+kit corresponde a 21.450 IDs e 5 eventos; como os eventos materializam os assentos do seu local, o total de
+linhas na tabela pode exceder os IDs físicos únicos da carga.
 
-## Variáveis de ambiente
+O `hold_ttl_seconds` configura o TTL em memória do processo para a integração da #24; a carga deve ser enviada
+depois que as réplicas sobem e de novo após reinícios. O escopo desta issue não adiciona uma tabela de
+configuração nem distribuição desse valor entre réplicas.
 
-| Variável no processo | Origem | Uso |
-|---|---|---|
-| `PORT` | `8080` no Compose | Porta HTTP interna |
-| `DATABASE_URL` | Compose + `INVENTORY_DB_PASSWORD` | Conexão como `inventory_svc` |
-| `REDIS_URL` | `INVENTORY_REDIS_URL` | Conexão ao Redis interno |
+As labels do Compose encaminham somente `GET /api/events*` e `POST /api/events` pelo Traefik. A rota
+`/internal/evaluation/load` não tem router público. O Inventário não publica sua porta no host; a rota é chamada
+pela rede interna do Compose. O `compose.yaml` passa `EVALUATION_MODE` ao serviço `inventory`, com padrão
+`false`; para ligar o modo, defina `EVALUATION_MODE=true` no `.env`, somente durante o uso do kit de avaliação.
 
-## Testes
+## Seed dos bots
 
-Na pasta do serviço:
+O README de `bots/` não fixa um ID de evento. O seed usa o ID legível e fixo `BOTS-TEST-500`, no local `BOTS`,
+setor `A`, com 500 assentos. Ele é idempotente e não sobrescreve o estado de assentos já existentes.
+
+Com o serviço `inventory` rodando no Compose, execute o seed dentro do container:
 
 ```bash
+docker compose exec inventory node dist/seed.js
+```
+
+Alternativamente, na pasta do serviço, com `DATABASE_URL` acessível:
+
+```bash
+npm run build
+node dist/seed.js
+```
+
+## Inicialização e testes
+
+O processo usa `PORT` (padrão `8080`), `DATABASE_URL` e `REDIS_URL`. Antes de abrir a porta, verifica Postgres e
+Redis e aplica migrações pendentes com `node-pg-migrate`. O histórico é `inventory.pgmigrations`; o usuário
+`inventory_svc` usa o schema `inventory`.
+
+Os testes de integração precisam de um `DATABASE_URL` acessível pelo processo de teste e usam o PostgreSQL real
+do Compose. A carga interna substitui o conteúdo inteiro do schema; rode o seed depois dos testes se quiser
+restaurar o evento de 500 assentos. A carga volumétrica mede e valida o tempo de inserção dos 21.450 IDs do kit.
+
+```bash
+cd services/inventory
 npm ci
-npm test
+npm run build
+DATABASE_URL=<URL acessível ao PostgreSQL do Compose como inventory_svc> npm test
 ```
 
-O teste de integração com os serviços do Compose pode ser feito com:
-
-```bash
-docker compose up -d --build inventory
-docker compose ps inventory
-curl http://localhost:8180/api/events
-```
+O Compose não publica a porta do PostgreSQL na máquina; execute o teste num processo conectado à rede `data` do
+Compose ou disponibilize a conexão localmente sem alterar a configuração do Compose.
