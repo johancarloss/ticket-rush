@@ -51,7 +51,7 @@ Segurar, renovar e vender valem para todos os assentos do pedido ou para nenhum:
 | `hold_owned_by_other` | Renovar ou vender: o hold é de outro comprador (o do pedido venceu e alguém pegou) |
 | `seat_already_sold` | Qualquer operação sobre assento vendido, exceto vender de novo para o mesmo comprador |
 
-O TTL vem de `HOLD_TTL_SECONDS` (padrão 300) e é trocado pela carga do kit (`hold_ttl_seconds`, 20 no kit). Cada pedido de segurar soma em `inventory_holds_total`, por assento: `won` se ganhou, `unavailable` se foi recusado.
+O TTL vem de `HOLD_TTL_SECONDS` (padrão 300) e é trocado pela carga do kit (`hold_ttl_seconds`, 20 no kit), que o grava em `inventory.hold_settings` para todas as réplicas. Cada pedido de segurar soma em `inventory_holds_total`, por assento: `won` se ganhou, `unavailable` se foi recusado.
 
 **Testes.** O [`test/holds.test.mjs`](../../services/inventory/test/holds.test.mjs) roda contra um Postgres real (precisa de `DATABASE_URL`; no CI, sem Postgres, é pulado). Cobre cada linha da tabela acima, o hold vencido sendo pego por outro comprador, e três disputas:
 
@@ -148,9 +148,7 @@ removendo eventos e assentos que não constem no corpo, e reinicializa os assent
 kit corresponde a 21.450 IDs e 5 eventos; como os eventos materializam os assentos do seu local, o total de
 linhas na tabela pode exceder os IDs físicos únicos da carga.
 
-O `hold_ttl_seconds` configura o TTL em memória do processo, usado pelas rotas de hold; a carga deve ser enviada
-depois que as réplicas sobem e de novo após reinícios. O escopo desta issue não adiciona uma tabela de
-configuração nem distribuição desse valor entre réplicas.
+O `hold_ttl_seconds` da carga é gravado, na mesma transação, na tabela `inventory.hold_settings` (uma linha só). As rotas de hold leem esse valor dentro da própria instrução SQL, então ele vale para todas as réplicas e sobrevive a reinícios, sem precisar mandar a carga de novo. Sem a linha, cada processo usa `HOLD_TTL_SECONDS`.
 
 As labels do Compose encaminham somente `GET /api/events*` e `POST /api/events` pelo Traefik. A rota
 `/internal/evaluation/load` não tem router público. O Inventário não publica sua porta no host; a rota é chamada

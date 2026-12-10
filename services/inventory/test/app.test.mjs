@@ -216,7 +216,8 @@ test("event routes and evaluation load use the Compose PostgreSQL database", {
       });
       const loadElapsedMs = performance.now() - loadStarted;
       assert.equal(loaded.status, 204);
-      assert.equal(runtimeSettings.holdTtlSeconds, evaluation.hold_ttl_seconds);
+      const ttl = await pool.query("SELECT hold_ttl_seconds FROM inventory.hold_settings");
+      assert.equal(ttl.rows[0].hold_ttl_seconds, evaluation.hold_ttl_seconds);
       assert.ok(loadElapsedMs < 10_000, `21,450 kit seats loaded in ${loadElapsedMs.toFixed(0)}ms (limit 10,000ms)`);
       console.log(`21,450 kit seat IDs loaded in ${loadElapsedMs.toFixed(0)}ms`);
       assert.equal((await fetch(`${baseUrl}/api/events/${createdEventId}`)).status, 404);

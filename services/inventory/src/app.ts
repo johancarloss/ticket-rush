@@ -434,7 +434,6 @@ async function handle(
       }
       throw error;
     }
-    runtimeSettings.holdTtlSeconds = load.hold_ttl_seconds;
     return { status: 204, route: "/internal/evaluation/load" };
   }
 
