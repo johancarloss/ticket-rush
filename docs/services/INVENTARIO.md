@@ -27,6 +27,43 @@ O índice `seats_event_sector_map_idx (event_id, sector, row_label, seat_number)
 setor, já ordenado por fila e número. A PK `(event_id, seat_id)` atende ao acesso do `UPDATE` condicional da #24;
 não há índice redundante de reserva.
 
+## Holds: segurar, renovar, vender e liberar
+
+As quatro rotas internas seguem o [ADR-004](../adr/0004-CONTROLE-DO-HOLD.md): o Postgres decide, numa única instrução SQL, quem fica com cada assento. O código está em [`src/holds.ts`](../../services/inventory/src/holds.ts). Todas recebem `{ "event_id", "buyer_id", "seat_ids" }`; IDs repetidos na lista contam uma vez.
+
+| Operação | Muda o assento quando | Repetir a chamada que já deu certo |
+|---|---|---|
+| Segurar | `available`, ou `held` com o hold vencido (`hold_until <= now()`) | `200` sem mudar nada, nem o `hold_until`, e com o cabeçalho `Idempotent-Replayed: true` |
+| Renovar | `held` pelo mesmo comprador; o `hold_until` vai para agora + TTL | `200`, renova de novo |
+| Vender | `held` pelo mesmo comprador | `200` sem mudar nada (assento já `sold` para ele) |
+| Liberar | `held` pelo mesmo comprador | `200`; o que já não está com ele conta como liberado |
+
+Segurar, renovar e vender valem para todos os assentos do pedido ou para nenhum: se um assento falhar, nada muda.
+
+**Como uma instrução só faz isso.** Cada operação é um `WITH` com três partes. A primeira trava as linhas pedidas com `FOR UPDATE`, sempre em ordem de `seat_id`. A segunda verifica se **todas** estão no estado esperado. A terceira faz o `UPDATE` só se a verificação passou. É uma ida ao banco, sem transação aberta entre chamadas. A ordem fixa das travas impede deadlock entre dois pedidos de vários assentos que se cruzam (ex.: um pede 1-2-3-4 e outro 4-3-2-1). A instrução devolve o estado das linhas **antes** da mudança, e é com ele que o serviço explica uma recusa ou reconhece uma repetição.
+
+**Hold vencido sem job.** Um `held` com `hold_until <= now()` conta como livre para o próximo que tentar segurar. Enquanto ninguém o pegar, o dono ainda pode renovar ou vender, o que cobre um pagamento que termina logo depois do fim do hold.
+
+**Respostas de recusa (`409`).** O `seat_ids` lista os assentos que causaram a recusa:
+
+| `error` | Quando |
+|---|---|
+| `seat_unavailable` | Segurar: assento com hold vigente de outro comprador, ou inexistente. Renovar ou vender: assento que não está mais com o comprador (liberado) |
+| `hold_owned_by_other` | Renovar ou vender: o hold é de outro comprador (o do pedido venceu e alguém pegou) |
+| `seat_already_sold` | Qualquer operação sobre assento vendido, exceto vender de novo para o mesmo comprador |
+
+O TTL vem de `HOLD_TTL_SECONDS` (padrão 300) e é trocado pela carga do kit (`hold_ttl_seconds`, 20 no kit). Cada pedido de segurar soma em `inventory_holds_total`, por assento: `won` se ganhou, `unavailable` se foi recusado.
+
+**Testes.** O [`test/holds.test.mjs`](../../services/inventory/test/holds.test.mjs) roda contra um Postgres real (precisa de `DATABASE_URL`; no CI, sem Postgres, é pulado). Cobre cada linha da tabela acima, o hold vencido sendo pego por outro comprador, e três disputas:
+
+| Disputa | Resultado esperado |
+|---|---|
+| 1.000 compradores pelo mesmo assento | exatamente 1 ganha, 999 recebem `409` |
+| Cenário `corrida` do kit: 500 compradores, 50 assentos | os 50 vendidos, nenhum duas vezes |
+| 200 pedidos de 4 assentos em ordens opostas | nenhum `500` (sem deadlock), exatamente 1 ganha |
+
+Os arquivos de teste rodam um de cada vez (`--test-concurrency=1`), porque a carga do kit, testada no `app.test.mjs`, apaga todos os eventos do schema.
+
 ## Formato do ID do assento
 
 O serviço extrai os componentes da direita, no padrão `LOCAL-SETOR-FILA-NÚMERO`. Por exemplo,
@@ -47,6 +84,11 @@ numéricos finais.
 | `GET /api/events/{id}` | Consulta evento; `404 event_not_found` se não existir |
 | `GET /api/events/{event_id}/seats?sector={setor}` | Lista `seat_id` e `status`; `404` para evento ou setor inexistente |
 | `POST /api/events` | Exige papel `organizer` em `X-User-Roles`; cria local/setores, evento e assentos numa transação |
+| `POST /internal/holds` | Segura todos os assentos pedidos para o comprador, ou nenhum. `200` com o preço de cada assento; `409` se algum estiver indisponível |
+| `POST /internal/holds/renew` | Renova o hold de todos os assentos, ou de nenhum, se continuam com o mesmo comprador |
+| `POST /internal/holds/sell` | Vende todos os assentos, ou nenhum, se continuam com o mesmo comprador |
+| `POST /internal/holds/release` | Libera os assentos que ainda estão com o comprador (compensação da SAGA) |
+| `POST /internal/evaluation/reset` | Devolve todos os assentos a `available`, apagando holds e vendas; só com `EVALUATION_MODE=true`, caso contrário `404` |
 | `POST /internal/evaluation/load` | Em uma transação, substitui todos os locais, setores, eventos e assentos pelo corpo da carga e configura `hold_ttl_seconds`; somente com `EVALUATION_MODE=true`, caso contrário responde `404` |
 
 O `POST /api/events` espera o formato de `CreateEventRequest` no contrato. O Guard/Traefik autentica a chamada;
@@ -73,7 +115,7 @@ Além das métricas padrão do Node.js e do processo (`nodejs_*`, `process_*`), 
 
 O rótulo `route` vem do padrão que o roteador devolve em `handle()`, então uma rota nova já entra nas métricas com o nome certo. A própria rota `/metrics` não é contada.
 
-A lógica de hold registra o resultado com `recordHold("won" | "unavailable", seats)`, uma vez por pedido, com o número de assentos envolvidos.
+A rota de segurar registra o resultado com `recordHold("won" | "unavailable", seats)`, uma vez por pedido, com o número de assentos pedidos.
 
 ### Traces
 
@@ -91,7 +133,7 @@ removendo eventos e assentos que não constem no corpo, e reinicializa os assent
 kit corresponde a 21.450 IDs e 5 eventos; como os eventos materializam os assentos do seu local, o total de
 linhas na tabela pode exceder os IDs físicos únicos da carga.
 
-O `hold_ttl_seconds` configura o TTL em memória do processo para a integração da #24; a carga deve ser enviada
+O `hold_ttl_seconds` configura o TTL em memória do processo, usado pelas rotas de hold; a carga deve ser enviada
 depois que as réplicas sobem e de novo após reinícios. O escopo desta issue não adiciona uma tabela de
 configuração nem distribuição desse valor entre réplicas.
 
