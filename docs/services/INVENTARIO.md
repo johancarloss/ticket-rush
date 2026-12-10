@@ -53,6 +53,34 @@ O `POST /api/events` espera o formato de `CreateEventRequest` no contrato. O Gua
 o serviço confere os papéis separando `X-User-Roles` por vírgula, removendo espaços e comparando exatamente com
 `organizer`. Um comprador ou uma chamada sem o papel recebe `403`.
 
+O Compose publica pelo Traefik somente as rotas públicas/externas do contrato. A consulta pública não usa Guard;
+`POST /api/events` passa por `buyer-auth@file`. Nenhuma rota `/internal/...`, `/health` ou `/metrics` recebe
+label do Traefik; `/metrics` só é alcançado pela rede interna, pelo Prometheus.
+
+## Observabilidade
+
+O serviço segue o guia de instrumentação ([INSTRUMENTACAO.md](../guides/INSTRUMENTACAO.md)). As métricas ficam em [`src/metrics.ts`](../../services/inventory/src/metrics.ts) e o tracing em [`src/tracing.ts`](../../services/inventory/src/tracing.ts).
+
+### Métricas (`GET /metrics`)
+
+Além das métricas padrão do Node.js e do processo (`nodejs_*`, `process_*`), o serviço expõe:
+
+| Métrica | Tipo | Rótulos | O que mede |
+|---|---|---|---|
+| `inventory_http_requests_total` | Counter | `route`, `method`, `status` | Requisições HTTP por padrão de rota (ex.: `/api/events/{event_id}/seats`, nunca o ID), método e código |
+| `inventory_http_request_duration_seconds` | Histogram | `route`, `method`, `status` | Duração das requisições HTTP, com os mesmos rótulos |
+| `inventory_holds_total` | Counter | `result` | Assentos que se tentou segurar, por resultado (`won` ou `unavailable`). As duas séries começam em zero |
+
+O rótulo `route` vem do padrão que o roteador devolve em `handle()`, então uma rota nova já entra nas métricas com o nome certo. A própria rota `/metrics` não é contada.
+
+A lógica de hold registra o resultado com `recordHold("won" | "unavailable", seats)`, uma vez por pedido, com o número de assentos envolvidos.
+
+### Traces
+
+O processo sobe com `node --import ./dist/tracing.js dist/main.js`, para o OpenTelemetry instrumentar `http`, `pg` e `ioredis` antes de o código os importar. O span HTTP de entrada continua o `traceparent` que o Traefik (ou o Checkout) envia, então o trecho do Inventário aparece dentro do mesmo trace, com o nome `MÉTODO rota` (ex.: `GET /api/events/{event_id}/seats`) e as consultas ao Postgres e ao Redis como filhos. `/health` e `/metrics` não geram trace. Sem `OTEL_EXPORTER_OTLP_ENDPOINT` o tracing fica desligado, como nos testes.
+
+Entram só as três instrumentações que o serviço usa, e não o pacote `auto-instrumentations-node`: ele traz cerca de 40 instrumentações e os detectores de nuvem do Google, e com eles cinco vulnerabilidades no `npm audit` (uma crítica, no `cross-spawn`). Com as três, o audit de produção fica zerado.
+
 O mapa não altera o estado persistido: um assento `held` com `hold_until <= now()` é retornado como `available`;
 um hold ainda vigente continua `held`. Não há job de expiração, e a corretude da reserva da #24 não depende de
 essa leitura.
@@ -71,6 +99,15 @@ As labels do Compose encaminham somente `GET /api/events*` e `POST /api/events` 
 `/internal/evaluation/load` não tem router público. O Inventário não publica sua porta no host; a rota é chamada
 pela rede interna do Compose. O `compose.yaml` passa `EVALUATION_MODE` ao serviço `inventory`, com padrão
 `false`; para ligar o modo, defina `EVALUATION_MODE=true` no `.env`, somente durante o uso do kit de avaliação.
+
+| Variável no processo | Origem | Uso |
+|---|---|---|
+| `PORT` | `8080` no Compose | Porta HTTP interna |
+| `DATABASE_URL` | Compose + `INVENTORY_DB_PASSWORD` | Conexão como `inventory_svc` |
+| `REDIS_URL` | `INVENTORY_REDIS_URL` | Conexão ao Redis interno |
+| `OTEL_SERVICE_NAME` | `inventory` no Compose | Nome do serviço nos traces |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4318` no Compose | Para onde os traces vão; vazio desliga o tracing |
+| `EVALUATION_MODE` | `false` no Compose | Ative (`true`) somente para o kit de avaliação; registra a rota interna de carga |
 
 ## Seed dos bots
 

@@ -1,3 +1,4 @@
+import { trace } from "@opentelemetry/api";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Pool } from "pg";
 import type { Logger } from "./logger.js";
@@ -14,6 +15,7 @@ import {
   type SectorInput,
   type VenueInput,
 } from "./repository.js";
+import { observeRequest, registry } from "./metrics.js";
 
 type JsonResponse = {
   status: number;
@@ -194,6 +196,31 @@ function forbidden(): JsonResponse {
   return errorResponse(403, "forbidden", "only organizers can create events", "/api/events");
 }
 
+function routeForRequest(method: string, pathname: string): string {
+  if (method === "GET" && pathname === "/health") {
+    return "/health";
+  }
+  if ((method === "GET" || method === "POST") && pathname === "/api/events") {
+    return "/api/events";
+  }
+  if (method === "GET" && /^\/api\/events\/[^/]+\/seats$/.test(pathname)) {
+    return "/api/events/{event_id}/seats";
+  }
+  if (method === "GET" && /^\/api\/events\/[^/]+$/.test(pathname)) {
+    return "/api/events/{id}";
+  }
+  if (method === "POST" && pathname === "/internal/evaluation/load") {
+    return "/internal/evaluation/load";
+  }
+  return "unmatched";
+}
+
+function nameActiveSpan(method: string, route: string): void {
+  const span = trace.getActiveSpan();
+  span?.setAttribute("http.route", route);
+  span?.updateName(`${method} ${route}`);
+}
+
 async function handle(
   request: IncomingMessage,
   pathname: string,
@@ -324,6 +351,18 @@ async function handle(
   return errorResponse(404, "not_found", "route not found", "unmatched");
 }
 
+async function serveMetrics(response: ServerResponse, logger: Logger): Promise<void> {
+  try {
+    const body = await registry.metrics();
+    response.writeHead(200, { "content-type": registry.contentType });
+    response.end(body);
+  } catch (error) {
+    logger.error("metrics collection failed", { error: error instanceof Error ? error.message : String(error) });
+    response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+    response.end("metrics unavailable");
+  }
+}
+
 export function createAppServer(
   logger: Logger,
   pool: Pool,
@@ -337,9 +376,22 @@ export function createAppServer(
     holdTtlSeconds: options.holdTtlSeconds ?? 300,
   };
   return createServer((request, response) => {
-    let resultRoute = "unmatched";
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const method = request.method ?? "UNKNOWN";
+    if (method === "GET" && url.pathname === "/metrics") {
+      void serveMetrics(response, logger);
+      return;
+    }
+
+    const startedAt = process.hrtime.bigint();
+    let resultRoute = routeForRequest(method, url.pathname);
+    let resultStatus = 500;
+    response.once("finish", () => {
+      const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+      observeRequest(resultRoute, method, resultStatus, seconds);
+    });
+
     void (async () => {
-      const url = new URL(request.url ?? "/", "http://localhost");
       const result = await handle(
         request,
         url.pathname,
@@ -349,15 +401,18 @@ export function createAppServer(
         runtimeSettings,
       );
       resultRoute = result.route;
+      resultStatus = result.status;
+      nameActiveSpan(method, result.route);
       logger.info("http request handled", {
-        method: request.method ?? "UNKNOWN",
+        method,
         route: result.route,
         status: result.status,
       });
       respond(response, result);
     })().catch((error: unknown) => {
+      nameActiveSpan(method, resultRoute);
       logger.error("http request failed", {
-        method: request.method ?? "UNKNOWN",
+        method,
         route: resultRoute,
         error: error instanceof Error ? error.message : String(error),
       });

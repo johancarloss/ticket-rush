@@ -324,6 +324,9 @@ services:
       PORT: "8080"
       DATABASE_URL: postgres://inventory_svc:${INVENTORY_DB_PASSWORD}@postgres:5432/ticketrush
       REDIS_URL: ${INVENTORY_REDIS_URL:-redis://redis:6379}
+      OTEL_SERVICE_NAME: inventory
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
     depends_on:
       postgres:
         condition: service_healthy
@@ -332,6 +335,7 @@ services:
     networks:
       - edge
       - data
+      - observability
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
       interval: 10s
