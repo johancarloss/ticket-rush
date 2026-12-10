@@ -258,6 +258,12 @@ export async function loadEvaluationData(pool: Pool, input: EvaluationLoadInput)
       );
     }
     await insertSeatRows(client, eventRows);
+    await client.query(
+      `INSERT INTO inventory.hold_settings (singleton, hold_ttl_seconds)
+       VALUES (true, $1)
+       ON CONFLICT (singleton) DO UPDATE SET hold_ttl_seconds = EXCLUDED.hold_ttl_seconds`,
+      [input.hold_ttl_seconds],
+    );
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");

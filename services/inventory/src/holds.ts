@@ -63,7 +63,7 @@ const HOLD_SQL = `
            held_by = $3,
            hold_until = CASE
              WHEN l.status = 'held' AND l.held_by = $3 AND l.hold_until > now() THEN l.hold_until
-             ELSE now() + make_interval(secs => $4)
+             ELSE now() + make_interval(secs => coalesce((SELECT hold_ttl_seconds FROM inventory.hold_settings), $4))
            END
       FROM locked l, verdict v
      WHERE v.all_ok AND s.event_id = $1 AND s.seat_id = l.seat_id
@@ -84,7 +84,7 @@ const RENEW_SQL = `
   ),
   applied AS (
     UPDATE inventory.seats s
-       SET hold_until = now() + make_interval(secs => $4)
+       SET hold_until = now() + make_interval(secs => coalesce((SELECT hold_ttl_seconds FROM inventory.hold_settings), $4))
       FROM locked l, verdict v
      WHERE v.all_ok AND s.event_id = $1 AND s.seat_id = l.seat_id
     RETURNING s.seat_id
