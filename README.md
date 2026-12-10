@@ -12,7 +12,7 @@ A proposta enviada no Projeto 01 está em [`docs/PROPOSTA.md`](docs/PROPOSTA.md)
 |---|---|---|
 | Projeto 01: definição do grupo e tema | 09/10/2026 | Proposta enviada |
 | Projeto 02: documentação inicial (C4, ADRs, stack, setup) | 06/11/2026 | Documentação e infraestrutura prontas (v0.3.0); esqueleto dos serviços em andamento |
-| Projeto 03: documentação final, código e testes | 11/12/2026 | Pendente |
+| Projeto 03: documentação final, código e testes | 11/12/2026 | Entrada, Inventário, Pagamento, Notificação, Estatísticas, observabilidade, deploy e CI prontos e testados; Checkout (orquestração da compra) não entregue ([evolução](docs/architecture/EVOLUCAO.md#v05-serviços-de-domínio-e-entrega-do-projeto-03-10122026)) |
 
 ## Equipe
 
@@ -41,12 +41,12 @@ flowchart TB
     checkout["<b>Checkout</b><br/>[TypeScript / Node]<br/>Orquestra a compra (SAGA):<br/>reservar, pagar, confirmar ou compensar"]
     notification["<b>Notificação</b><br/>[Go]<br/>Envia o e-mail de confirmação"]
     stats["<b>Estatísticas</b><br/>[Go]<br/>Contadores de vendas por evento"]
-    postgres[("<b>PostgreSQL</b><br/>Um schema por serviço:<br/>inventory, checkout,<br/>notification, stats")]
+    postgres[("<b>PostgreSQL</b><br/>Um schema por serviço:<br/>inventory, checkout, payment,<br/>notification, stats")]
     redis[("<b>Redis</b><br/>Cache do mapa de assentos<br/>e streams de eventos")]
   end
 
   payment["<b>Provedor de pagamento</b><br/>[Sistema externo, Go]<br/>Simulado, com atrasos e falhas"]
-  email["<b>Provedor de e-mail</b><br/>[Sistema externo]"]
+  email["<b>Provedor de e-mail</b><br/>[Sistema externo]<br/>Mailpit no ambiente local"]
 
   buyer -- "HTTPS" --> traefik
   organizer -- "HTTPS" --> traefik
@@ -72,6 +72,7 @@ flowchart TB
   stats -- "SQL" --> postgres
   notification -- "SQL" --> postgres
   notification -- "SMTP" --> email
+  payment -- "SQL (schema payment)" --> postgres
 
   classDef person fill:#08427b,stroke:#052e56,color:#fff
   classDef adversary fill:#8b1e1e,stroke:#5c1414,color:#fff
@@ -131,16 +132,29 @@ TypeScript (Node.js) e Go, PostgreSQL, Redis, Traefik, Keycloak, Docker Compose,
 
 ## Como executar
 
+Requisitos: Docker 25 ou mais recente, com o plugin Compose, e as portas `8180` a `8186` livres.
+
 ```bash
+git clone https://github.com/johancarloss/ticket-rush.git && cd ticket-rush
 cp .env.example .env      # depois troque todos os valores change-me
-docker compose up -d
+docker compose up -d --build
+docker compose ps         # espere todos ficarem (healthy); o Keycloak leva cerca de 30 s
 ```
 
-Instruções completas, endereços e comandos em [docs/infra/COMO-EXECUTAR.md](docs/infra/COMO-EXECUTAR.md).
+Criar um evento de teste com 500 assentos e ler o mapa pela entrada pública:
 
-## Próximos passos
+```bash
+docker compose exec inventory node dist/seed.js
+curl "http://localhost:8180/api/events/BOTS-TEST-500/seats?sector=A"
+```
 
-As tarefas do Projeto 03 (entrega em 11/12/2026) estão em [docs/tarefas/README.md](docs/tarefas/README.md), com o grafo de dependências e o que cada integrante pode começar agora. O andamento fica no [quadro do projeto](https://github.com/users/johancarloss/projects/1).
+Painéis, só da própria máquina: Grafana em `http://127.0.0.1:8182/`, Prometheus em `http://127.0.0.1:8183/targets`, Jaeger em `http://127.0.0.1:8184/` e os e-mails da Notificação no Mailpit em `http://127.0.0.1:8186/`.
+
+Instruções completas, endereços, como obter um token e comandos do dia a dia em [docs/infra/COMO-EXECUTAR.md](docs/infra/COMO-EXECUTAR.md). Os testes de carga da entrada estão em [bots/k6](bots/k6/README.md), e o kit de avaliação da disciplina em [kit-avaliacao](kit-avaliacao/README.md).
+
+## Estado da entrega
+
+O que foi construído e testado, o que mudou em relação ao planejado e o que ficou de fora estão na [evolução da arquitetura](docs/architecture/EVOLUCAO.md#v05-serviços-de-domínio-e-entrega-do-projeto-03-10122026), nos [resultados dos testes](docs/TESTES.md#resultados) e nas [lições aprendidas](docs/TESTES.md#lições-aprendidas). As tarefas e o andamento estão em [docs/tarefas/README.md](docs/tarefas/README.md) e no [quadro do projeto](https://github.com/users/johancarloss/projects/1).
 
 ## Ferramentas de IA utilizadas
 

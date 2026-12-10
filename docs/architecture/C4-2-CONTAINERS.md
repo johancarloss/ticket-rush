@@ -16,12 +16,12 @@ flowchart TB
     checkout["<b>Checkout</b><br/>[TypeScript / Node]<br/>Orquestra a compra (SAGA):<br/>reservar, pagar, confirmar ou compensar"]
     notification["<b>Notificação</b><br/>[Go]<br/>Envia o e-mail de confirmação"]
     stats["<b>Estatísticas</b><br/>[Go]<br/>Contadores de vendas por evento"]
-    postgres[("<b>PostgreSQL</b><br/>Um schema por serviço:<br/>inventory, checkout,<br/>notification, stats")]
+    postgres[("<b>PostgreSQL</b><br/>Um schema por serviço:<br/>inventory, checkout, payment,<br/>notification, stats")]
     redis[("<b>Redis</b><br/>Cache do mapa de assentos<br/>e streams de eventos")]
   end
 
   payment["<b>Provedor de pagamento</b><br/>[Sistema externo, Go]<br/>Simulado, com atrasos e falhas"]
-  email["<b>Provedor de e-mail</b><br/>[Sistema externo]"]
+  email["<b>Provedor de e-mail</b><br/>[Sistema externo]<br/>Mailpit no ambiente local"]
 
   buyer -- "HTTPS" --> traefik
   organizer -- "HTTPS" --> traefik
@@ -47,6 +47,7 @@ flowchart TB
   stats -- "SQL" --> postgres
   notification -- "SQL" --> postgres
   notification -- "SMTP" --> email
+  payment -- "SQL (schema payment)" --> postgres
 
   classDef person fill:#08427b,stroke:#052e56,color:#fff
   classDef adversary fill:#8b1e1e,stroke:#5c1414,color:#fff
@@ -63,7 +64,9 @@ flowchart TB
   style tr fill:#f4f8fc,stroke:#0b4884,stroke-dasharray: 6 4
 ```
 
-Fora do diagrama, para não poluir: todos os containers exportam métricas para o **Prometheus** e traces para o **Jaeger**, e os painéis ficam no **Grafana**. Os **bots** de carga também não aparecem, porque do ponto de vista do sistema eles são os atores Comprador e Cambista, rodando de outra máquina.
+O Pagamento continua fora da fronteira do sistema, porque representa o gateway de cartão de terceiros, mas na implementação ele guarda as cobranças num schema próprio do mesmo Postgres, com usuário `payment_svc`, para que a idempotência sobreviva a reinícios ([PAGAMENTO.md](../services/PAGAMENTO.md)). O provedor de e-mail é o Mailpit no ambiente local.
+
+Fora do diagrama, para não poluir: todos os containers exportam métricas para o **Prometheus** e traces para o **Jaeger**, e os painéis ficam no **Grafana**. Os **bots** de carga também não aparecem, porque do ponto de vista do sistema eles são os atores Comprador e Cambista, rodando de outra máquina (k6 para a entrada, em [`bots/k6`](../../bots/k6/README.md), e 2.005 contas de teste no Keycloak).
 
 Também fora do diagrama: o serviço **Evaluation**, que só sobe no modo de avaliação e traduz as rotas de teste do kit do professor para as rotas internas dos serviços ([ADR-011](../adr/0011-KIT-DE-AVALIACAO.md)); e o segundo slot de cada serviço durante um deploy (`<serviço>-green`, [ADR-009](../adr/0009-DEPLOY-BLUE-GREEN-CANARY.md)). Na entrada, antes do Guard, o Traefik limita quantas compras estão em andamento ao mesmo tempo (controle de admissão, [TRAEFIK.md](../infra/TRAEFIK.md)).
 
@@ -76,7 +79,7 @@ Também fora do diagrama: o serviço **Evaluation**, que só sobe no modo de ava
 | Identidade | Keycloak (pronto) | usuários e credenciais | Johan |
 | Inventário | TypeScript | schema `inventory`: eventos, assentos, holds | Luis |
 | Checkout | TypeScript | schema `checkout`: pedidos e estado da SAGA | Bruno |
-| Pagamento (externo) | Go | transações simuladas | Diego |
+| Pagamento (externo) | Go | schema `payment`: cobranças e estornos simulados, com idempotência | Diego |
 | Notificação | Go | schema `notification`: pedidos já notificados | Diego |
 | Estatísticas | Go | schema `stats`: contadores de vendas | Diego |
 | Evaluation (só no modo de avaliação) | Go | nenhum (traduz as rotas do kit) | Johan |
@@ -94,3 +97,11 @@ Cada decisão com a alternativa considerada e o preço aceito. As que pesam mais
 - **Inventário e Checkout não ficam expostos.** Só o Traefik recebe tráfego de fora, então o token e o rate limit valem para todo mundo, inclusive para o cambista.
 - **Keycloak em vez de um serviço de login próprio**, para ter OAuth2/OIDC real sem escrever código de autenticação.
 - O evento `TicketIssued` sai por Transactional Outbox ([ADR-001](../adr/0001-SAGA-HIBRIDA.md)), e o controle do hold fica no Postgres, com o Redis só como cache de leitura ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)).
+
+## O que os testes mostraram sobre estas decisões
+
+- **Postgres como fonte da verdade do hold (ADR-004): confirmado.** 1.000 compradores no mesmo assento deram exatamente 1 vencedor, e o cenário `corrida` do kit (500 compradores, 50 assentos) vendeu os 50 sem repetir. O que o ADR não previa: pedido de vários assentos precisa travar as linhas sempre na mesma ordem, ou dois pedidos cruzados se travam um ao outro ([INVENTARIO.md](../services/INVENTARIO.md#holds-segurar-renovar-vender-e-liberar)).
+- **Redis como ponto único de falha: menor do que o previsto.** Com o Redis parado, o mapa responde do Postgres e o Guard deixa passar (fail-open), então a compra não para. O que para é só o que é assíncrono por natureza (eventos pós-compra), e ele espera o Redis voltar. Ver a [divergência com o ADR-006](../TESTES.md#divergência-com-o-adr-006).
+- **Um salto a mais pelo Guard: confirmado como barato.** 1,0 ms no p95 a cerca de 350 requisições por segundo ([TESTES.md](../TESTES.md#resultados)).
+- **Guard fail-closed: mudou o código de resposta.** Com as duas réplicas fora, o Traefik respondia `500`; passou a responder `503` por uma rota interna ([ADR-012](../adr/0012-GUARD-INDISPONIVEL-503.md)).
+- **Configuração em memória não serve com réplicas.** O tempo do hold que o kit configura ficava só no processo que recebia a carga; passou para o Postgres, para valer em todas as réplicas.
