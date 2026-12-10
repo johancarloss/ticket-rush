@@ -1,4 +1,4 @@
-# Dashboards are JSON files in infra/grafana/dashboards, versioned in Git .
+# Dashboards are JSON files in infra/grafana/dashboards, versioned in Git.
 apiVersion: 1
 
 providers:

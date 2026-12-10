@@ -40,8 +40,24 @@ Ficam em [`infra/grafana/dashboards/`](../../infra/grafana/dashboards/), como JS
 | Painel | Mostra |
 |---|---|
 | Entrada (Traefik e Guard) | Requisições por rota e código, decisões do Guard, latência do Guard e das rotas |
+| Venda (reservas, latência e erros) | Assentos segurados e recusados, tentativas de segurar por segundo (ganhou × indisponível), recusas na entrada (limite por conta, admissão, Guard indisponível), latência p95 por serviço, p50/p95/p99 do Inventário, erros 5xx por serviço, acerto do cache do mapa e requisições por rota do Inventário |
+| Pós-compra (pagamento e eventos) | Cobranças e estornos por resultado, `TicketIssued` processados por consumidor e resultado, mensagens na DLQ e atraso dos consumidores (p95, da compra até o processamento) |
 
-Os painéis da venda e da SAGA, e o alerta de estorno parado, são a issue #47.
+Os números grandes no topo dos painéis contam o intervalo escolhido no Grafana (`$__range`); os gráficos mostram a taxa por segundo na janela de 1 minuto.
+
+Pedidos por estado e o alerta de pedido aguardando estorno há mais de 10 minutos (ADR-001) dependem das métricas do Checkout (#39), que ainda não existe; o painel Pós-compra deixa isso escrito no lugar.
+
+## Alertas
+
+Também versionados, em [`infra/grafana/provisioning/alerting/alerts.yml`](../../infra/grafana/provisioning/alerting/alerts.yml), na pasta Ticket Rush do Grafana (*Alerting → Alert rules*).
+
+| Alerta | Dispara quando | O que fazer |
+|---|---|---|
+| Mensagem na DLQ | Algum `TicketIssued` foi para `tickets.issued.dead` nos últimos 10 minutos, na Notificação ou nas Estatísticas | Ver o pedido e o erro no log do consumidor e com `XRANGE tickets.issued.dead - +` ([NOTIFICACAO.md](../services/NOTIFICACAO.md), [ESTATISTICAS.md](../services/ESTATISTICAS.md)) |
+
+Conferido em 10/12/2026 numa cópia isolada: com mensagens inválidas publicadas em `tickets.issued`, o alerta passou a `Alerting` em cerca de um minuto.
+
+**Limite conhecido.** Os contadores por resultado da Notificação, das Estatísticas e do Pagamento só aparecem no `/metrics` na primeira vez que acontecem. O Prometheus não sabe que eles valiam zero antes, então o `increase()` não conta essa primeira ocorrência: a primeira mensagem na DLQ depois de o serviço subir não dispara o alerta, a segunda dispara. A correção é iniciar as séries em zero ao subir o serviço, como o Inventário faz com `inventory_holds_total`.
 
 ## Primeiro resultado (19/11/2026)
 
