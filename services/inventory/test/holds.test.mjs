@@ -18,6 +18,8 @@ async function withInventory(run, { holdTtlSeconds = 300, evaluationMode = true 
   await once(server, "listening");
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const createdEvents = [];
+  let changedTtl = false;
+  let restoreTtl = null;
   const api = {
     pool,
     runtimeSettings,
@@ -51,6 +53,16 @@ async function withInventory(run, { holdTtlSeconds = 300, evaluationMode = true 
       const text = await response.text();
       return { status: response.status, headers: response.headers, body: text ? JSON.parse(text) : undefined };
     },
+    async setSharedTtl(seconds) {
+      const previous = await pool.query("SELECT hold_ttl_seconds FROM inventory.hold_settings");
+      restoreTtl = previous.rows[0]?.hold_ttl_seconds ?? null;
+      await pool.query(
+        `INSERT INTO inventory.hold_settings (singleton, hold_ttl_seconds) VALUES (true, $1)
+         ON CONFLICT (singleton) DO UPDATE SET hold_ttl_seconds = EXCLUDED.hold_ttl_seconds`,
+        [seconds],
+      );
+      changedTtl = true;
+    },
     async seat(eventId, seatId) {
       const result = await pool.query(
         "SELECT status, held_by, sold_to, hold_until FROM inventory.seats WHERE event_id = $1 AND seat_id = $2",
@@ -64,6 +76,11 @@ async function withInventory(run, { holdTtlSeconds = 300, evaluationMode = true 
   } finally {
     server.closeAllConnections();
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    if (changedTtl) {
+      await (restoreTtl === null
+        ? pool.query("DELETE FROM inventory.hold_settings")
+        : pool.query("UPDATE inventory.hold_settings SET hold_ttl_seconds = $1", [restoreTtl]));
+    }
     for (const { eventId, venueId } of createdEvents) {
       await pool.query("DELETE FROM inventory.events WHERE event_id = $1", [eventId]);
       await pool.query("DELETE FROM inventory.sectors WHERE venue_id = $1", [venueId]);
@@ -135,7 +152,7 @@ test("repeating a successful hold changes nothing and is flagged as a replay", r
 test("an expired hold counts as free without any job", requiresDatabase, async () => {
   await withInventory(async (api) => {
     const { eventId, seatIds } = await api.createEvent(1);
-    api.runtimeSettings.holdTtlSeconds = 1;
+    await api.setSharedTtl(1);
     assert.equal((await api.call("/internal/holds", { event_id: eventId, buyer_id: "A", seat_ids: seatIds })).status, 200);
     assert.equal((await api.call("/internal/holds", { event_id: eventId, buyer_id: "B", seat_ids: seatIds })).status, 409);
 
@@ -272,6 +289,21 @@ test("overlapping multi-seat holds never deadlock", requiresDatabase, async () =
     }));
     assert.equal(results.filter((result) => result.status === 500).length, 0);
     assert.equal(results.filter((result) => result.status === 200).length, 1);
+  });
+});
+
+test("the TTL set by the kit load reaches every replica, not only the one that got the load", requiresDatabase, async () => {
+  await withInventory(async (api) => {
+    const { eventId, seatIds } = await api.createEvent(1);
+    await api.setSharedTtl(20);
+    // This server never received the load and still has the 300 s default in memory.
+    assert.equal(api.runtimeSettings.holdTtlSeconds, 300);
+    await api.call("/internal/holds", { event_id: eventId, buyer_id: "A", seat_ids: seatIds });
+    const seconds = (await api.pool.query(
+      "SELECT extract(epoch FROM hold_until - now())::integer AS left FROM inventory.seats WHERE event_id = $1",
+      [eventId],
+    )).rows[0].left;
+    assert.ok(seconds > 15 && seconds <= 20, `hold lasts ${seconds}s, expected about 20`);
   });
 });
 
