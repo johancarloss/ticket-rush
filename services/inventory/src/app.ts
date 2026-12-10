@@ -15,12 +15,14 @@ import {
   type SectorInput,
   type VenueInput,
 } from "./repository.js";
-import { observeRequest, registry } from "./metrics.js";
+import { holdSeats, releaseSeats, renewHold, resetHoldsAndSales, sellSeats, type HoldCommand } from "./holds.js";
+import { observeRequest, recordHold, registry } from "./metrics.js";
 
 type JsonResponse = {
   status: number;
   route: string;
   body?: object;
+  headers?: Record<string, string>;
 };
 
 export interface InventoryRuntimeSettings {
@@ -36,7 +38,7 @@ function respond(response: ServerResponse, result: JsonResponse): void {
     response.end();
     return;
   }
-  response.writeHead(result.status, { "content-type": "application/json; charset=utf-8" });
+  response.writeHead(result.status, { ...result.headers, "content-type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(result.body ?? {}));
 }
 
@@ -178,6 +180,87 @@ function parseEvaluationLoad(value: unknown): EvaluationLoadInput | undefined {
   };
 }
 
+function parseHoldCommand(value: unknown): HoldCommand | undefined {
+  if (
+    !isRecord(value)
+    || !hasOnlyKeys(value, ["event_id", "buyer_id", "seat_ids"])
+    || !nonEmptyString(value.event_id)
+    || !nonEmptyString(value.buyer_id)
+    || !Array.isArray(value.seat_ids)
+    || value.seat_ids.length === 0
+    || !value.seat_ids.every(nonEmptyString)
+  ) {
+    return undefined;
+  }
+  return { event_id: value.event_id, buyer_id: value.buyer_id, seat_ids: value.seat_ids };
+}
+
+const HOLD_ROUTES = new Set([
+  "/internal/holds",
+  "/internal/holds/renew",
+  "/internal/holds/sell",
+  "/internal/holds/release",
+]);
+
+function conflict(route: string, error: string, seatIds: string[]): JsonResponse {
+  const messages: Record<string, string> = {
+    seat_unavailable: "one or more seats are unavailable",
+    hold_owned_by_other: "hold belongs to another buyer",
+    seat_already_sold: "seat was already sold",
+  };
+  return { status: 409, route, body: { error, message: messages[error] ?? error, seat_ids: seatIds } };
+}
+
+async function handleHoldOperation(
+  request: IncomingMessage,
+  route: string,
+  pool: Pool,
+  runtimeSettings: InventoryRuntimeSettings,
+): Promise<JsonResponse> {
+  let body: unknown;
+  try {
+    body = await readJson(request);
+  } catch {
+    return errorResponse(400, "invalid_request", "request body must be valid JSON", route);
+  }
+  const command = parseHoldCommand(body);
+  if (!command) {
+    return errorResponse(400, "invalid_request", "request body does not match the seat request schema", route);
+  }
+
+  if (route === "/internal/holds") {
+    const outcome = await holdSeats(pool, command, runtimeSettings.holdTtlSeconds);
+    const requestedSeats = new Set(command.seat_ids).size;
+    recordHold(outcome.ok ? "won" : "unavailable", requestedSeats);
+    if (!outcome.ok) {
+      return conflict(route, outcome.error, outcome.seat_ids);
+    }
+    return {
+      status: 200,
+      route,
+      headers: outcome.replayed ? { "idempotent-replayed": "true" } : undefined,
+      body: { event_id: command.event_id, buyer_id: command.buyer_id, seats: outcome.seats },
+    };
+  }
+  if (route === "/internal/holds/renew") {
+    const outcome = await renewHold(pool, command, runtimeSettings.holdTtlSeconds);
+    if (!outcome.ok) {
+      return conflict(route, outcome.error, outcome.seat_ids);
+    }
+    return { status: 200, route, body: { event_id: command.event_id, buyer_id: command.buyer_id, seats: outcome.seats } };
+  }
+  if (route === "/internal/holds/sell") {
+    const outcome = await sellSeats(pool, command);
+    return outcome.ok
+      ? { status: 200, route, body: { seats: outcome.seats } }
+      : conflict(route, outcome.error, outcome.seat_ids);
+  }
+  const outcome = await releaseSeats(pool, command);
+  return outcome.ok
+    ? { status: 200, route, body: { seat_ids: outcome.seat_ids } }
+    : conflict(route, outcome.error, outcome.seat_ids);
+}
+
 async function readJson(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -211,6 +294,12 @@ function routeForRequest(method: string, pathname: string): string {
   }
   if (method === "POST" && pathname === "/internal/evaluation/load") {
     return "/internal/evaluation/load";
+  }
+  if (method === "POST" && pathname === "/internal/evaluation/reset") {
+    return "/internal/evaluation/reset";
+  }
+  if (method === "POST" && HOLD_ROUTES.has(pathname)) {
+    return pathname;
   }
   return "unmatched";
 }
@@ -345,6 +434,19 @@ async function handle(
     }
     runtimeSettings.holdTtlSeconds = load.hold_ttl_seconds;
     return { status: 204, route: "/internal/evaluation/load" };
+  }
+
+  if (request.method === "POST" && HOLD_ROUTES.has(pathname)) {
+    return handleHoldOperation(request, pathname, pool, runtimeSettings);
+  }
+
+  if (request.method === "POST" && pathname === "/internal/evaluation/reset") {
+    request.resume();
+    if (!evaluationMode) {
+      return errorResponse(404, "not_found", "route not available", "/internal/evaluation/reset");
+    }
+    await resetHoldsAndSales(pool);
+    return { status: 204, route: "/internal/evaluation/reset" };
   }
 
   request.resume();
