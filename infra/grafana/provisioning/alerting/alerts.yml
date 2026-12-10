@@ -1,0 +1,41 @@
+# Alert rules versioned in Git, like the dashboards. The alert on orders waiting for a refund (ADR-001) needs the
+# Checkout metrics (#39) and is added with them.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: pos-compra
+    folder: Ticket Rush
+    interval: 30s
+    rules:
+      - uid: dlq-cresceu
+        title: Mensagem na DLQ
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: Um TicketIssued falhou 3 vezes e foi para tickets.issued.dead (ADR-006).
+          description: Ver qual consumidor e qual pedido no log e com XRANGE tickets.issued.dead.
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              expr: (sum(increase(notification_messages_total{result="dlq"}[10m])) or vector(0)) + (sum(increase(stats_messages_total{result="dlq"}[10m])) or vector(0))
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
