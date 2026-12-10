@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node --import ./dist/tracing.js dist/main.js",
-    "test": "npm run build && node --test test/*.test.mjs"
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs"
   },
   "dependencies": {
     "@opentelemetry/api": "1.10.0",
