@@ -1,12 +1,12 @@
 import { trace } from "@opentelemetry/api";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import type { Logger } from "./logger.js";
 import {
   createEvent,
   EventAlreadyExistsError,
   getEvent,
-  getEventSeats,
   InvalidLoadReferenceError,
   listEvents,
   loadEvaluationData,
@@ -17,6 +17,7 @@ import {
 } from "./repository.js";
 import { holdSeats, releaseSeats, renewHold, resetHoldsAndSales, sellSeats, type HoldCommand } from "./holds.js";
 import { observeRequest, recordHold, registry } from "./metrics.js";
+import { readSeatMap } from "./seat-map-cache.js";
 
 type JsonResponse = {
   status: number;
@@ -317,6 +318,7 @@ async function handle(
   pool: Pool,
   evaluationMode: boolean,
   runtimeSettings: InventoryRuntimeSettings,
+  redis: Redis | undefined,
 ): Promise<JsonResponse> {
   if (request.method === "GET" && pathname === "/health") {
     return { status: 200, route: "/health", body: { status: "ok" } };
@@ -374,7 +376,7 @@ async function handle(
     if (!sector) {
       return errorResponse(400, "invalid_request", "sector query parameter is required", "/api/events/{event_id}/seats");
     }
-    const result = await getEventSeats(pool, eventId, sector);
+    const result = await readSeatMap(redis, pool, eventId, sector);
     if (!result.eventExists) {
       return errorResponse(404, "event_not_found", `event ${eventId} not found`, "/api/events/{event_id}/seats");
     }
@@ -472,6 +474,7 @@ export function createAppServer(
     evaluationMode?: boolean;
     holdTtlSeconds?: number;
     runtimeSettings?: InventoryRuntimeSettings;
+    redis?: Redis;
   } = {},
 ): Server {
   const runtimeSettings = options.runtimeSettings ?? {
@@ -501,6 +504,7 @@ export function createAppServer(
         pool,
         options.evaluationMode ?? false,
         runtimeSettings,
+        options.redis,
       );
       resultRoute = result.route;
       resultStatus = result.status;

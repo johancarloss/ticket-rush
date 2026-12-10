@@ -48,15 +48,22 @@ async function start(): Promise<void> {
     lazyConnect: true,
     connectTimeout: 5000,
     maxRetriesPerRequest: 1,
+    // With Redis down, commands fail at once and the seat map is read from Postgres, instead of queueing
+    // until Redis comes back.
+    enableOfflineQueue: false,
+    commandTimeout: 200,
   });
+  redis.on("error", (error: Error) => logger.error("redis error", { error: error.message }));
 
   let server: ReturnType<typeof createAppServer>;
   const port = readPort();
 
   try {
     await pool.query("SELECT 1");
-    await redis.connect();
-    await redis.ping();
+    // Redis is only a read cache, so the service starts without it and ioredis keeps reconnecting.
+    await redis.connect().catch((error: unknown) => {
+      logger.error("redis unavailable at startup, serving seat map from postgres", { error: errorMessage(error) });
+    });
     await runMigrations(requiredEnv("DATABASE_URL"), (message) => {
       logger.info("database migration", { message });
     });
@@ -64,6 +71,7 @@ async function start(): Promise<void> {
     server = createAppServer(logger, pool, {
       evaluationMode: process.env.EVALUATION_MODE === "true",
       holdTtlSeconds: readHoldTtlSeconds(),
+      redis,
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

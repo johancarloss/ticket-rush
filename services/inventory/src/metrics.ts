@@ -37,6 +37,23 @@ export function recordHold(result: HoldResult, seats = 1): void {
   holds.labels(result).inc(seats);
 }
 
+export type SeatMapCacheResult = "hit" | "miss" | "error";
+
+export const seatMapCache = new client.Counter({
+  name: "inventory_seat_map_cache_total",
+  help: "Seat map reads, by cache result (hit, miss, or error when Redis failed and Postgres answered).",
+  labelNames: ["result"],
+  registers: [registry],
+});
+
+for (const result of ["hit", "miss", "error"] satisfies SeatMapCacheResult[]) {
+  seatMapCache.labels(result).inc(0);
+}
+
+export function recordSeatMapCache(result: SeatMapCacheResult): void {
+  seatMapCache.labels(result).inc();
+}
+
 export function observeRequest(route: string, method: string, status: number, seconds: number): void {
   const labels = { route, method, status: String(status) };
   httpRequests.inc(labels);
