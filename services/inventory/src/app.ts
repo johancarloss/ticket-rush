@@ -1,75 +1,371 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Pool } from "pg";
 import type { Logger } from "./logger.js";
+import {
+  createEvent,
+  EventAlreadyExistsError,
+  getEvent,
+  getEventSeats,
+  InvalidLoadReferenceError,
+  listEvents,
+  loadEvaluationData,
+  type EvaluationLoadInput,
+  type EventInput,
+  type SectorInput,
+  type VenueInput,
+} from "./repository.js";
 
 type JsonResponse = {
   status: number;
   route: string;
-  body: Record<string, unknown>;
+  body?: object;
 };
 
-function respond(response: ServerResponse, result: JsonResponse): void {
-  response.writeHead(result.status, { "content-type": "application/json; charset=utf-8" });
-  response.end(JSON.stringify(result.body));
+export interface InventoryRuntimeSettings {
+  holdTtlSeconds: number;
 }
 
-function handle(request: IncomingMessage, pathname: string): JsonResponse {
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const EVENT_FIELDS = ["event_id", "name", "venue_id", "starts_at"] as const;
+
+function respond(response: ServerResponse, result: JsonResponse): void {
+  if (result.status === 204) {
+    response.writeHead(204);
+    response.end();
+    return;
+  }
+  response.writeHead(result.status, { "content-type": "application/json; charset=utf-8" });
+  response.end(JSON.stringify(result.body ?? {}));
+}
+
+function errorResponse(status: number, error: string, message: string, route: string): JsonResponse {
+  return { status, route, body: { error, message } };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isDateTime(value: unknown): value is string {
+  return typeof value === "string" && value.includes("T") && Number.isFinite(Date.parse(value));
+}
+
+function parseSector(value: unknown): SectorInput | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, ["sector", "price_cents", "seat_ids"])) {
+    return undefined;
+  }
+  if (
+    !nonEmptyString(value.sector)
+    || typeof value.price_cents !== "number"
+    || !Number.isSafeInteger(value.price_cents)
+    || (value.price_cents as number) < 1
+    || !Array.isArray(value.seat_ids)
+    || value.seat_ids.length === 0
+    || !value.seat_ids.every(nonEmptyString)
+  ) {
+    return undefined;
+  }
+  return {
+    sector: value.sector,
+    price_cents: value.price_cents as number,
+    seat_ids: value.seat_ids,
+  };
+}
+
+function parseEventFields(value: Record<string, unknown>): Omit<EventInput, "sectors"> | undefined {
+  if (
+    !hasOnlyKeys(value, EVENT_FIELDS)
+    || !nonEmptyString(value.event_id)
+    || !nonEmptyString(value.name)
+    || !nonEmptyString(value.venue_id)
+    || !isDateTime(value.starts_at)
+  ) {
+    return undefined;
+  }
+  return {
+    event_id: value.event_id,
+    name: value.name,
+    venue_id: value.venue_id,
+    starts_at: value.starts_at,
+  };
+}
+
+function parseCreateEvent(value: unknown): EventInput | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, [...EVENT_FIELDS, "sectors"])) {
+    return undefined;
+  }
+  const event = parseEventFields({
+    event_id: value.event_id,
+    name: value.name,
+    venue_id: value.venue_id,
+    starts_at: value.starts_at,
+  });
+  if (!event || !Array.isArray(value.sectors) || value.sectors.length === 0) {
+    return undefined;
+  }
+  const sectors = value.sectors.map(parseSector);
+  if (
+    sectors.some((sector) => sector === undefined)
+    || new Set((sectors as SectorInput[]).map((sector) => sector.sector)).size !== sectors.length
+  ) {
+    return undefined;
+  }
+  return { ...event, sectors: sectors as SectorInput[] };
+}
+
+function parseVenue(value: unknown): VenueInput | undefined {
+  if (
+    !isRecord(value)
+    || !hasOnlyKeys(value, ["venue_id", "name", "sectors"])
+    || !nonEmptyString(value.venue_id)
+    || !nonEmptyString(value.name)
+    || !Array.isArray(value.sectors)
+    || value.sectors.length === 0
+  ) {
+    return undefined;
+  }
+  const sectors = value.sectors.map(parseSector);
+  if (
+    sectors.some((sector) => sector === undefined)
+    || new Set((sectors as SectorInput[]).map((sector) => sector.sector)).size !== sectors.length
+  ) {
+    return undefined;
+  }
+  return { venue_id: value.venue_id, name: value.name, sectors: sectors as SectorInput[] };
+}
+
+function parseEvaluationLoad(value: unknown): EvaluationLoadInput | undefined {
+  if (
+    !isRecord(value)
+    || !hasOnlyKeys(value, ["hold_ttl_seconds", "venues", "events"])
+    || typeof value.hold_ttl_seconds !== "number"
+    || !Number.isInteger(value.hold_ttl_seconds)
+    || (value.hold_ttl_seconds as number) < 1
+    || (value.hold_ttl_seconds as number) > 3600
+    || !Array.isArray(value.venues)
+    || value.venues.length === 0
+    || !Array.isArray(value.events)
+    || value.events.length === 0
+  ) {
+    return undefined;
+  }
+
+  const venues = value.venues.map(parseVenue);
+  const events = value.events.map((candidate) =>
+    isRecord(candidate) ? parseEventFields(candidate) : undefined);
+  if (
+    venues.some((venue) => venue === undefined)
+    || events.some((event) => event === undefined)
+    || new Set((venues as VenueInput[]).map((venue) => venue.venue_id)).size !== venues.length
+    || new Set((events as EvaluationLoadInput["events"]).map((event) => event.event_id)).size !== events.length
+  ) {
+    return undefined;
+  }
+  return {
+    hold_ttl_seconds: value.hold_ttl_seconds as number,
+    venues: venues as VenueInput[],
+    events: events as EvaluationLoadInput["events"],
+  };
+}
+
+async function readJson(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_BODY_BYTES) {
+      throw new SyntaxError("request body is too large");
+    }
+    chunks.push(buffer);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+}
+
+function forbidden(): JsonResponse {
+  return errorResponse(403, "forbidden", "only organizers can create events", "/api/events");
+}
+
+async function handle(
+  request: IncomingMessage,
+  pathname: string,
+  searchParams: URLSearchParams,
+  pool: Pool,
+  evaluationMode: boolean,
+  runtimeSettings: InventoryRuntimeSettings,
+): Promise<JsonResponse> {
   if (request.method === "GET" && pathname === "/health") {
     return { status: 200, route: "/health", body: { status: "ok" } };
   }
 
   if (request.method === "GET" && pathname === "/api/events") {
-    return { status: 200, route: "/api/events", body: { events: [] } };
+    const events = await listEvents(pool);
+    return { status: 200, route: "/api/events", body: { events } };
   }
 
-  if (request.method === "GET" && /^\/api\/events\/[^/]+\/seats$/.test(pathname)) {
+  if (request.method === "POST" && pathname === "/api/events") {
+    const roles = request.headers["x-user-roles"];
+    const roleList = typeof roles === "string" ? roles.split(",").map((role) => role.trim()) : [];
+    if (!roleList.includes("organizer")) {
+      request.resume();
+      return forbidden();
+    }
+    let body: unknown;
+    try {
+      body = await readJson(request);
+    } catch {
+      return errorResponse(400, "invalid_request", "request body must be valid JSON", "/api/events");
+    }
+    const event = parseCreateEvent(body);
+    if (!event) {
+      return errorResponse(400, "invalid_request", "request body does not match CreateEventRequest", "/api/events");
+    }
+    try {
+      await createEvent(pool, event);
+    } catch (error) {
+      if (error instanceof EventAlreadyExistsError) {
+        return errorResponse(409, "event_already_exists", error.message, "/api/events");
+      }
+      if (error instanceof InvalidLoadReferenceError) {
+        return errorResponse(400, "invalid_request", error.message, "/api/events");
+      }
+      throw error;
+    }
     return {
-      status: 200,
-      route: "/api/events/{event_id}/seats",
-      body: { seats: [] },
+      status: 201,
+      route: "/api/events",
+      body: {
+        event_id: event.event_id,
+        name: event.name,
+        venue_id: event.venue_id,
+        starts_at: event.starts_at,
+      },
     };
+  }
+
+  const seatsMatch = pathname.match(/^\/api\/events\/([^/]+)\/seats$/);
+  if (request.method === "GET" && seatsMatch) {
+    const eventId = decodeURIComponent(seatsMatch[1]);
+    const sector = searchParams.get("sector");
+    if (!sector) {
+      return errorResponse(400, "invalid_request", "sector query parameter is required", "/api/events/{event_id}/seats");
+    }
+    const result = await getEventSeats(pool, eventId, sector);
+    if (!result.eventExists) {
+      return errorResponse(404, "event_not_found", `event ${eventId} not found`, "/api/events/{event_id}/seats");
+    }
+    if (!result.sectorExists) {
+      return errorResponse(
+        404,
+        "sector_not_found",
+        `sector ${sector} not found for event ${eventId}`,
+        "/api/events/{event_id}/seats",
+      );
+    }
+    return { status: 200, route: "/api/events/{event_id}/seats", body: { seats: result.seats } };
   }
 
   const eventMatch = pathname.match(/^\/api\/events\/([^/]+)$/);
   if (request.method === "GET" && eventMatch) {
-    return {
-      status: 404,
-      route: "/api/events/{id}",
-      body: {
-        error: "event_not_found",
-        message: `event ${eventMatch[1]} not found`,
-      },
-    };
+    const eventId = decodeURIComponent(eventMatch[1]);
+    const event = await getEvent(pool, eventId);
+    if (!event) {
+      return errorResponse(404, "event_not_found", `event ${eventId} not found`, "/api/events/{id}");
+    }
+    return { status: 200, route: "/api/events/{id}", body: event };
   }
 
-  if (request.method === "POST" && pathname === "/api/events") {
-    request.resume();
-    return {
-      status: 501,
-      route: "/api/events",
-      body: {
-        error: "not_implemented",
-        message: "event creation is not implemented in the skeleton",
-      },
-    };
+  if (request.method === "POST" && pathname === "/internal/evaluation/load") {
+    if (!evaluationMode) {
+      request.resume();
+      return errorResponse(404, "not_found", "route not available", "/internal/evaluation/load");
+    }
+    let body: unknown;
+    try {
+      body = await readJson(request);
+    } catch {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "request body must be valid JSON",
+        "/internal/evaluation/load",
+      );
+    }
+    const load = parseEvaluationLoad(body);
+    if (!load) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "request body does not match EvaluationLoadRequest",
+        "/internal/evaluation/load",
+      );
+    }
+    try {
+      await loadEvaluationData(pool, load);
+    } catch (error) {
+      if (error instanceof InvalidLoadReferenceError) {
+        return errorResponse(400, "invalid_request", error.message, "/internal/evaluation/load");
+      }
+      throw error;
+    }
+    runtimeSettings.holdTtlSeconds = load.hold_ttl_seconds;
+    return { status: 204, route: "/internal/evaluation/load" };
   }
 
   request.resume();
-  return {
-    status: 404,
-    route: "unmatched",
-    body: { error: "not_found", message: "route not found" },
-  };
+  return errorResponse(404, "not_found", "route not found", "unmatched");
 }
 
-export function createAppServer(logger: Logger): Server {
+export function createAppServer(
+  logger: Logger,
+  pool: Pool,
+  options: {
+    evaluationMode?: boolean;
+    holdTtlSeconds?: number;
+    runtimeSettings?: InventoryRuntimeSettings;
+  } = {},
+): Server {
+  const runtimeSettings = options.runtimeSettings ?? {
+    holdTtlSeconds: options.holdTtlSeconds ?? 300,
+  };
   return createServer((request, response) => {
-    const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
-    const result = handle(request, pathname);
-    logger.info("http request handled", {
-      method: request.method ?? "UNKNOWN",
-      route: result.route,
-      status: result.status,
+    let resultRoute = "unmatched";
+    void (async () => {
+      const url = new URL(request.url ?? "/", "http://localhost");
+      const result = await handle(
+        request,
+        url.pathname,
+        url.searchParams,
+        pool,
+        options.evaluationMode ?? false,
+        runtimeSettings,
+      );
+      resultRoute = result.route;
+      logger.info("http request handled", {
+        method: request.method ?? "UNKNOWN",
+        route: result.route,
+        status: result.status,
+      });
+      respond(response, result);
+    })().catch((error: unknown) => {
+      logger.error("http request failed", {
+        method: request.method ?? "UNKNOWN",
+        route: resultRoute,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (!response.headersSent) {
+        respond(response, errorResponse(500, "internal_error", "an internal error occurred", resultRoute));
+      } else {
+        response.destroy();
+      }
     });
-    respond(response, result);
   });
 }
