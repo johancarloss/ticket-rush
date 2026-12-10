@@ -128,6 +128,19 @@ Cada teste que roda ganha uma entrada na seção abaixo, com:
 
 Resultado que não passou fica registrado também. Ele conta como lição aprendida, e o professor avalia "insights e lições aprendidas" (seção 4 do enunciado).
 
+## Lições aprendidas
+
+O que planejamos, o que mudou e por quê, por parte do sistema. Os aprendizados de cada versão, com mais detalhe, estão na [evolução da arquitetura](architecture/EVOLUCAO.md).
+
+| Parte | Planejado | O que mudou e por quê |
+|---|---|---|
+| Entrada (Traefik e Guard) | Guard fail-closed e rate limit por conta com o Redis | O rate limit ficou fail-open quando o Redis cai, para não parar a venda por causa de um contador ([GUARD.md](infra/GUARD.md#se-o-redis-cair-deixa-passar-fail-open)). O fail-closed do Guard respondia `500`, que o kit conta como erro; passou a `503` ([ADR-012](adr/0012-GUARD-INDISPONIVEL-503.md)). Entrou um controle de admissão no Traefik para o pico de abertura, que não estava no plano |
+| Inventário | `UPDATE` condicional por assento (ADR-004) e cache de 2 s | O `UPDATE` virou uma instrução só para o pedido inteiro, com as linhas travadas em ordem, para valer "tudo ou nada" sem deadlock. O tempo do hold do kit saiu da memória para o Postgres por causa das réplicas. O cache precisou falhar na hora com o Redis fora, ou o mapa travaria |
+| Pagamento | Sistema externo simulado, sem dado no nosso banco | Ganhou schema próprio para a idempotência sobreviver a reinícios ([PAGAMENTO.md](services/PAGAMENTO.md)) |
+| Notificação e Estatísticas | Consumidores com retry e DLQ (ADR-006) | Um consumidor com o nome da máquina perdia as mensagens pendentes quando o container era recriado; a Notificação passou a reivindicar mensagens pendentes de qualquer consumidor do grupo (`XPENDING` + `XCLAIM`), então outra réplica as termina. Com o Postgres parado, as Estatísticas não mandam a mensagem para a DLQ e gravam quando ele volta |
+| Checkout | SAGA orquestrada, Outbox, Circuit Breaker e job de recuperação (ADR-001, ADR-008) | Não entrou no repositório até 10/12. Por isso a compra de ponta a ponta e os testes C2 e R1 a R4 não foram medidos; os serviços em volta dele foram testados isoladamente |
+| Testes | Teste de carga com 2.000 bots como medida principal | Sem o Checkout, as garantias centrais foram medidas no nível de cada serviço: a disputa de assentos direto no Inventário e a contenção de cambistas direto na entrada |
+
 ## Resultados
 
 | Data | Teste | Resultado | Detalhe |
@@ -149,3 +162,10 @@ Resultado que não passou fica registrado também. Ele conta como lição aprend
 | 02/12/2026 | R10: Keycloak parado por 20 s (fãs a 50 req/s) | Passou | Compradores com token continuaram: 900 de 900 com `200` durante a queda (o Guard guarda as chaves públicas em memória). Login novo falhou durante a queda e voltou depois |
 | 02/12/2026 | Custo do Guard sob carga (cerca de 350 req/s, 34.649 decisões) | Medido | Decisão em 0,7 ms (p50), 1,0 ms (p95) e 2,2 ms (p99). O histograma do Traefik não serve para isso: as faixas padrão começam em 100 ms |
 | 03/12/2026 | R9 de novo, com o Guard atrás da rota interna do Traefik (ADR-012) | Passou | Durante a queda, 900 de 903 recusadas com `503` e 3 sem resposta. No teste inteiro, a fatia contada como erro pelo critério do kit caiu de 34,7% para 0,7%: 17 `502` e 3 sem resposta no segundo exato da queda. R8 de novo: 9.001 de 9.001 com `200`. Custo da volta interna: cerca de 0,4 ms (p50 de 2,06 para 2,45 ms, p95 de 3,53 para 3,94 ms, com a carga do S5) |
+| 09/12/2026 | Observabilidade do Inventário | Passou | Alvo `inventory` `up` no Prometheus; o span `GET /api/events/{event_id}/seats` aparece dentro do trace do Traefik, com o mesmo `trace_id`, e as consultas ao Postgres e ao Redis como filhas ([INVENTARIO.md](services/INVENTARIO.md#observabilidade)) |
+| 10/12/2026 | C1 no nível do serviço: 1.000 compradores no mesmo assento, chamando o Inventário direto (sem Traefik e Guard), Postgres 17 | Passou | Exatamente 1 `200` e 999 `409 seat_unavailable` ([INVENTARIO.md](services/INVENTARIO.md#holds-segurar-renovar-vender-e-liberar)). O C1 completo, pela entrada e com os bots, depende do Checkout |
+| 10/12/2026 | Cenário `corrida` do kit no nível do serviço: 500 compradores, 50 assentos, cada um tentando assentos em ordem aleatória até conseguir e vender | Passou | 50 vendidos, nenhum duas vezes (conferido no banco) |
+| 10/12/2026 | Pedidos de vários assentos cruzados: 200 pedidos de 4 assentos, metade em ordem inversa | Passou | Nenhum `500` (sem deadlock), exatamente 1 vencedor |
+| 10/12/2026 | Hold vencido sem job | Passou | Com o tempo do hold em 1 s, outro comprador segura o assento depois do vencimento, e a venda pelo comprador antigo é recusada com `hold_owned_by_other` |
+| 10/12/2026 | Prévia do R7 no Inventário: `docker compose stop redis` e leitura do mapa | Passou | 500 assentos com `200` direto do Postgres, contados como `error` em `inventory_seat_map_cache_total`; com o Redis de volta, `hit` de novo sem reiniciar o serviço. O Inventário também subiu com o Redis parado. O R7 completo, com o C2 rodando, depende do Checkout |
+| 10/12/2026 | Tempo do hold do kit em mais de uma réplica | Passou | Uma réplica que não recebeu a carga segura o assento por 20 s (o valor do kit), e não pelos 300 s do padrão |
