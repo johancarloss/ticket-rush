@@ -32,6 +32,17 @@ python3 -c "import secrets; print(secrets.token_urlsafe(18))"
 | `http://127.0.0.1:8184/` | Jaeger, para procurar traces |
 | `http://127.0.0.1:8186/` | Mailpit, com os e-mails de confirmação enviados pela Notificação. Só da própria máquina |
 
+## Primeiro teste
+
+Com tudo `healthy`, crie o evento de teste dos bots (500 assentos no setor `A`) e leia o mapa pela entrada pública, que não exige login:
+
+```bash
+docker compose exec inventory node dist/seed.js
+curl "http://localhost:8180/api/events/BOTS-TEST-500/seats?sector=A"
+```
+
+A segunda leitura em menos de 2 s sai do cache no Redis; dá para ver em `inventory_seat_map_cache_total` no Prometheus, e o trace da leitura no Jaeger (serviço `inventory`).
+
 ## Comandos do dia a dia
 
 | Comando | Para quê |
@@ -73,4 +84,4 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |
 | Inventário | [INVENTARIO.md](../services/INVENTARIO.md) |
 
-O Checkout ainda não está no Compose; entra com o próprio esqueleto.
+O Checkout ainda não está no Compose.
