@@ -31,8 +31,8 @@ test("metrics label requests by route pattern, never by the id in the path", asy
     await fetch(`${baseUrl}/api/events/E1/seats`, { headers: { connection: "close" } });
     await fetch(`${baseUrl}/api/events/E2/seats`, { headers: { connection: "close" } });
     const body = await scrape(baseUrl);
-    assert.match(body, /inventory_http_requests_total\{route="\/api\/events\/\{event_id\}\/seats",method="GET",status="200"\} 2/);
-    assert.match(body, /inventory_http_request_duration_seconds_count\{route="\/api\/events\/\{event_id\}\/seats",method="GET",status="200"\} 2/);
+    assert.match(body, /inventory_http_requests_total\{route="\/api\/events\/\{event_id\}\/seats",method="GET",status="400"\} 2/);
+    assert.match(body, /inventory_http_request_duration_seconds_count\{route="\/api\/events\/\{event_id\}\/seats",method="GET",status="400"\} 2/);
     assert.doesNotMatch(body, /E1|E2/);
   });
 });

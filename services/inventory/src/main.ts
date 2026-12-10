@@ -20,6 +20,14 @@ function readPort(): number {
   return port;
 }
 
+function readHoldTtlSeconds(): number {
+  const seconds = Number(process.env.HOLD_TTL_SECONDS ?? "300");
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
+    throw new Error("HOLD_TTL_SECONDS must be an integer between 1 and 3600");
+  }
+  return seconds;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -53,7 +61,10 @@ async function start(): Promise<void> {
       logger.info("database migration", { message });
     });
 
-    server = createAppServer(logger);
+    server = createAppServer(logger, pool, {
+      evaluationMode: process.env.EVALUATION_MODE === "true",
+      holdTtlSeconds: readHoldTtlSeconds(),
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.once("listening", resolve);

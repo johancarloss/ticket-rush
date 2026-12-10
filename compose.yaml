@@ -326,6 +326,7 @@ services:
       REDIS_URL: ${INVENTORY_REDIS_URL:-redis://redis:6379}
       OTEL_SERVICE_NAME: inventory
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
     depends_on:
       postgres:
         condition: service_healthy
