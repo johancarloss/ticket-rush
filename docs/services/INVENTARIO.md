@@ -1,8 +1,7 @@
 # Inventário
 
 O Inventário é o serviço TypeScript dono dos eventos, locais, setores e assentos. O PostgreSQL no schema
-`inventory` é a fonte da verdade do estado dos assentos. O Redis permanece reservado ao cache de leitura da issue
-#25; a leitura implementada aqui consulta o PostgreSQL diretamente.
+`inventory` é a fonte da verdade do estado dos assentos. O Redis guarda só o cache de leitura do mapa de assentos.
 
 Código em [`services/inventory/`](../../services/inventory/) e contrato em
 [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml).
@@ -64,6 +63,21 @@ O TTL vem de `HOLD_TTL_SECONDS` (padrão 300) e é trocado pela carga do kit (`h
 
 Os arquivos de teste rodam um de cada vez (`--test-concurrency=1`), porque a carga do kit, testada no `app.test.mjs`, apaga todos os eventos do schema.
 
+## Cache do mapa de assentos
+
+Na abertura das vendas, milhares de pessoas atualizam o mapa ao mesmo tempo. O `GET /api/events/{event_id}/seats` usa Cache-Aside no Redis ([`src/seat-map-cache.ts`](../../services/inventory/src/seat-map-cache.ts)):
+
+1. Procura a chave `inventory:seatmap:<evento>:<setor>` no Redis. Achou: responde com ela, sem ir ao Postgres.
+2. Não achou: lê do Postgres e grava a lista com validade de 2 s (`SET ... PX 2000`).
+
+Só mapas encontrados entram no cache; um `404` de evento ou setor digitado errado não fica guardado. Não há invalidação quando um assento muda: o mapa pode mostrar um assento já segurado como livre por até 2 s, e quem tenta segurá-lo recebe `409`, porque quem decide é o Postgres (ADR-004).
+
+**Redis fora.** O cliente roda com `enableOfflineQueue: false` e `commandTimeout: 200`, então, com o Redis parado, o comando falha na hora, em vez de esperar numa fila, e o mapa é lido do Postgres: mais lento, mas de pé. O serviço também sobe sem o Redis (só registra o erro) e o cliente se reconecta sozinho quando ele volta.
+
+A métrica `inventory_seat_map_cache_total{result}` conta cada leitura do mapa como `hit`, `miss` ou `error` (Redis falhou e o Postgres respondeu). As três séries começam em zero.
+
+Conferido no Compose: duas leituras seguidas deram 1 `miss` e 1 `hit`; com `docker compose stop redis`, as leituras seguintes responderam `200` com os 500 assentos do seed e contaram como `error`; com o Redis de volta, o cache voltou a funcionar sem reiniciar o serviço. Os testes em [`test/seat-map-cache.test.mjs`](../../services/inventory/test/seat-map-cache.test.mjs) precisam de `DATABASE_URL` e `REDIS_URL` e são pulados no CI.
+
 ## Formato do ID do assento
 
 O serviço extrai os componentes da direita, no padrão `LOCAL-SETOR-FILA-NÚMERO`. Por exemplo,
@@ -111,6 +125,7 @@ Além das métricas padrão do Node.js e do processo (`nodejs_*`, `process_*`), 
 |---|---|---|---|
 | `inventory_http_requests_total` | Counter | `route`, `method`, `status` | Requisições HTTP por padrão de rota (ex.: `/api/events/{event_id}/seats`, nunca o ID), método e código |
 | `inventory_http_request_duration_seconds` | Histogram | `route`, `method`, `status` | Duração das requisições HTTP, com os mesmos rótulos |
+| `inventory_seat_map_cache_total` | Counter | `result` | Leituras do mapa por resultado do cache (`hit`, `miss` ou `error`). As três séries começam em zero |
 | `inventory_holds_total` | Counter | `result` | Assentos que se tentou segurar, por resultado (`won` ou `unavailable`). As duas séries começam em zero |
 
 O rótulo `route` vem do padrão que o roteador devolve em `handle()`, então uma rota nova já entra nas métricas com o nome certo. A própria rota `/metrics` não é contada.
