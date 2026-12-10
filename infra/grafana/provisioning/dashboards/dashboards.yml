@@ -1,4 +1,4 @@
-# Dashboards are JSON files in infra/grafana/dashboards, versioned in Git (issue #47 adds the sale and SAGA panels).
+# Dashboards are JSON files in infra/grafana/dashboards, versioned in Git.
 apiVersion: 1
 
 providers:
