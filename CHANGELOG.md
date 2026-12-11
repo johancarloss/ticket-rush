@@ -4,6 +4,32 @@ Mudanças notáveis do projeto, agrupadas por versão. Cada versão corresponde 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+Entrega do Projeto 03: serviços de domínio, observabilidade, deploy sem queda e documentação final. O Checkout (orquestração da compra) ainda não entrou.
+
+### Funcionalidades
+- Inventário: eventos e assentos no Postgres, criação de evento por organizador, carga do kit em lote e seed de 500 assentos para os bots.
+- Inventário: segurar, renovar, vender e liberar assentos com `UPDATE` condicional, tudo ou nada por pedido, sem deadlock e com hold vencido sem job (ADR-004).
+- Inventário: mapa de assentos com Cache-Aside no Redis (2 s) e queda para o Postgres com o Redis fora.
+- Pagamento simulado com idempotência por `Idempotency-Key`, recusas e atrasos configuráveis.
+- Notificação (e-mail pelo Mailpit) e Estatísticas consumindo o `TicketIssued` com retry e DLQ.
+- Controle de admissão no Traefik e Guard respondendo `503` quando indisponível (ADR-012).
+- Deploy Blue-Green e Canary com `scripts/deploy.sh` (ADR-009) e adaptador do kit de avaliação (ADR-011).
+
+### Observabilidade
+- Métricas Prometheus e traces OpenTelemetry/Jaeger em Guard, Inventário, Pagamento, Notificação e Estatísticas.
+- Painéis Venda e Pós-compra no Grafana e alerta de mensagem na DLQ, provisionados pelo repositório.
+
+### Correções
+- Tempo do hold configurado pelo kit vale para todas as réplicas do Inventário (gravado no Postgres).
+
+### Documentação
+- C4, evolução da arquitetura (v0.5), padrões com o estado de cada um, resultados dos testes, lições aprendidas e README com o passo a passo do clone até o mapa de assentos.
+
+### Interno
+- CI por serviço com CodeQL, Trivy, SBOM e busca de segredos.
+
 ## [0.3.2] - 2026-11-13
 
 Tarefas do Projeto 03 organizadas, depois da apresentação do Projeto 02.
