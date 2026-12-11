@@ -65,6 +65,8 @@ No banco, cada mudança de estado executa um único `UPDATE checkout.orders SET 
 
 Pedidos em `RESERVED` cujo `hold_until` já venceu são projetados imediatamente como `CANCELLED` (`cancel_reason: "expired"`) nas leituras públicas (`resolveEffectiveStatus`), sem depender de timer ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)).
 
+Se o Checkout interromper uma reserva antes de gravar o hold, a mesma chave idempotente continua esperando enquanto o prazo original estiver ativo. Depois desse prazo a repetição responde `409 seat_unavailable`. Uma resposta tardia do Inventário não reativa a reserva vencida.
+
 ## Outbox e emissão de ingressos
 
 O Checkout grava `CONFIRMED` e o evento [`TicketIssued`](../contracts/EVENTOS.md#ticketissued) na mesma transação PostgreSQL. A tabela `checkout.outbox` guarda uma linha por pedido, com identificador da mensagem, payload serializado e datas de criação e publicação. O evento usa o `trace_id` de um `traceparent` válido ou gera um novo contexto.

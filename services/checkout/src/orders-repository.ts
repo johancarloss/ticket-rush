@@ -481,7 +481,7 @@ export class OrderRepository {
     pricedSeats: Array<{ seatId: string; priceCents: number }>,
     holdUntil: Date,
     now: Date = new Date(),
-  ): Promise<OrderRecord> {
+  ): Promise<OrderRecord | null> {
     const totalCents = pricedSeats.reduce((sum, seat) => sum + seat.priceCents, 0);
     const client = await this.db.connect();
     try {
@@ -501,13 +501,14 @@ export class OrderRepository {
              total_cents = $2,
              hold_until = $3,
              updated_at = $4
-         WHERE order_id = $1
+         WHERE order_id = $1 AND status = 'RESERVED' AND NOT held AND hold_until > $4
          RETURNING ${ORDER_COLUMNS}`,
         [orderId, totalCents, holdUntil, now],
       );
 
       if (orderRes.rows.length === 0) {
-        throw new Error(`order ${orderId} disappeared before hold finalization`);
+        await client.query("ROLLBACK");
+        return null;
       }
 
       const seatsMap = await this.loadSeatsForOrders(client, [orderId]);

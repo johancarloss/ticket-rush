@@ -109,6 +109,20 @@ O script obtém tokens reais do Keycloak e cria um evento novo pelo Traefik. Con
 | R9 | As duas réplicas do Guard caem | `docker kill` nas duas | Compra bloqueada (fail-closed); mapa de assentos continua funcionando | Códigos por rota no Traefik | ADR-002 | Johan | #58 |
 | R10 | Keycloak cai | `docker stop keycloak` com carga | Compradores já logados continuam comprando (o Guard tem as chaves em memória); novos logins falham | Decisões do Guard; erros no login | ADR-007 | Johan | #58 |
 
+### R1 automatizado (#55)
+
+Em um Compose local descartável, inicie os mesmos serviços da compra ponta a ponta com `EVALUATION_MODE=true` e `GUARD_RATE_LIMIT_PER_SECOND=10000`. Esse limite permite dirigir a carga de teste pelo Traefik com um token de laboratório. O Checkout recebe uma identidade de avaliação por comprador, independentemente do token compartilhado.
+
+```bash
+EVALUATION_MODE=true CHECKOUT_CRASH_CONFIRM=local node --env-file=.env scripts/checkout/crash-under-load.mjs
+```
+
+Por padrão, 2.000 compradores de avaliação disputam os 500 assentos de um evento novo com 32 workers. Para uma rodada menor, ajuste `CHECKOUT_CRASH_BUYERS` e `CHECKOUT_CRASH_PARALLELISM`. A automação de R1 força uma cobrança aprovada cujo resultado chega como erro ao Checkout e verifica no banco que o pedido permanece em `PAYING`. Com a carga ativa, derruba um contêiner do Checkout com `docker kill` e reinicia o mesmo contêiner. As tentativas de compra reutilizam suas chaves de idempotência durante a interrupção.
+
+A [consulta de invariantes](../scripts/checkout/crash-invariants.sql) restringe a leitura ao evento do teste. Ela usa o estado efetivo para reservas expiradas, conforme a API, e verifica estados finais, cobranças duplicadas e correspondência entre pedidos confirmados e vendas no Inventário. A saída JSON mede o tempo do kill à confirmação do pedido já cobrado e o tempo até todos os pedidos chegarem a um estado final. O workflow **Checkout integration** guarda esse resultado no resumo da execução.
+
+Essa rodada de R1 mede recuperação sob carga em ambiente isolado. C2 (#54) mede o pico com contas reais de carga e coleta latência e vazão do sistema.
+
 ### Divergência com o ADR-006
 
 O ADR-006 diz que, com o Redis fora, "a compra é bloqueada". Isso deixou de ser verdade com o rate limit (#71): o Guard passou a deixar a requisição passar quando não consegue contar (fail-open, justificativa no [GUARD.md](infra/GUARD.md#se-o-redis-cair-deixa-passar-fail-open)), e o Inventário e o Checkout guardam o que importa no Postgres. Com o Redis fora, então, a compra deve **continuar**: o mapa fica mais lento sem o cache, o `TicketIssued` espera na outbox e sai quando o Redis voltar, e o limite por conta fica desligado nesse intervalo, com o limite de 4 assentos do Checkout segurando o cambista.
@@ -180,3 +194,5 @@ O que planejamos, o que mudou e por quê, por parte do sistema. Os aprendizados 
 | 10/12/2026 | Hold vencido sem job | Passou | Com o tempo do hold em 1 s, outro comprador segura o assento depois do vencimento, e a venda pelo comprador antigo é recusada com `hold_owned_by_other` |
 | 10/12/2026 | Prévia do R7 no Inventário: `docker compose stop redis` e leitura do mapa | Passou | 500 assentos com `200` direto do Postgres, contados como `error` em `inventory_seat_map_cache_total`; com o Redis de volta, `hit` de novo sem reiniciar o serviço. O Inventário também subiu com o Redis parado. O R7 completo, com o C2 rodando, depende do Checkout |
 | 10/12/2026 | Tempo do hold do kit em mais de uma réplica | Passou | Uma réplica que não recebeu a carga segura o assento por 20 s (o valor do kit), e não pelos 300 s do padrão |
+| 11/12/2026 | Compra ponta a ponta (#53) no Compose do GitHub Actions | Passou | Pedido confirmado, quatro assentos vendidos, e-mail recebido, estatísticas atualizadas, pagamento recusado com assento liberado e quinto assento rejeitado. [Execução do CI](https://github.com/johancarloss/ticket-rush/actions/runs/48725117296) |
+| 11/12/2026 | R1 (#55) no Compose do GitHub Actions, com 2.000 compradores de avaliação e 500 assentos | Passou | 32 compradores ativos ao disparar o kill. O pedido já cobrado confirmou em 11,426 s. Todos chegaram ao estado final em 21,226 s: 498 confirmados e 1.503 cancelados (incluindo o pedido de controle na contagem total). Zero pedidos pendentes, cobranças duplicadas ou assentos com dois donos. [Execução do CI](https://github.com/johancarloss/ticket-rush/actions/runs/48725945904) |
