@@ -355,9 +355,14 @@ services:
   checkout:
     build: ./services/checkout
     image: ticket-rush/checkout:dev
+    deploy:
+      # Each replica is a separate Node event loop; one of them is the limit under a burst (#138).
+      # Replicas x DATABASE_POOL_MAX, doubled during a deploy by the green slot, must stay under max_connections.
+      replicas: ${CHECKOUT_REPLICAS:-3}
     environment:
       PORT: "8080"
       DATABASE_URL: postgres://checkout_svc:${CHECKOUT_DB_PASSWORD}@postgres:5432/ticketrush
+      DATABASE_POOL_MAX: ${CHECKOUT_DB_POOL_MAX:-10}
       REDIS_URL: ${CHECKOUT_REDIS_URL:-redis://redis:6379}
       INVENTORY_URL: ${CHECKOUT_INVENTORY_URL:-http://inventory:8080}
       PAYMENT_URL: ${CHECKOUT_PAYMENT_URL:-http://payment:8080}
@@ -391,9 +396,13 @@ services:
     profiles: ["deploy"]
     build: ./services/checkout
     image: ${CHECKOUT_GREEN_IMAGE:-ticket-rush/checkout:green}
+    deploy:
+      # Same capacity as blue, so "switch" (100% green) does not shrink the service during a deploy.
+      replicas: ${CHECKOUT_REPLICAS:-3}
     environment:
       PORT: "8080"
       DATABASE_URL: postgres://checkout_svc:${CHECKOUT_DB_PASSWORD}@postgres:5432/ticketrush
+      DATABASE_POOL_MAX: ${CHECKOUT_DB_POOL_MAX:-10}
       REDIS_URL: ${CHECKOUT_REDIS_URL:-redis://redis:6379}
       INVENTORY_URL: ${CHECKOUT_INVENTORY_URL:-http://inventory:8080}
       PAYMENT_URL: ${CHECKOUT_PAYMENT_URL:-http://payment:8080}
