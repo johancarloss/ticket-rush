@@ -1,0 +1,53 @@
+export interface CheckoutConfig {
+  port: number;
+  databaseUrl: string;
+  redisUrl: string;
+  inventoryUrl: string;
+  paymentUrl: string;
+  httpClientTimeoutMs: number;
+  evaluationMode: boolean;
+}
+
+export function readPort(rawPort: string | undefined = process.env.PORT): number {
+  const port = Number(rawPort ?? "8080");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("PORT must be an integer between 1 and 65535");
+  }
+  return port;
+}
+
+export function readBaseUrl(name: string, rawValue: string | undefined, fallback: string): string {
+  const candidate = (rawValue ?? fallback).trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`${name} must be a valid HTTP(S) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${name} must use http or https`);
+  }
+  return candidate.replace(/\/+$/, "");
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (!databaseUrl) {
+    throw new Error("missing required environment variable DATABASE_URL");
+  }
+
+  const timeoutMs = Number(env.HTTP_CLIENT_TIMEOUT_MS ?? "5000");
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 120000) {
+    throw new Error("HTTP_CLIENT_TIMEOUT_MS must be an integer between 50 and 120000");
+  }
+
+  return {
+    port: readPort(env.PORT),
+    databaseUrl,
+    redisUrl: (env.REDIS_URL ?? "redis://redis:6379").trim(),
+    inventoryUrl: readBaseUrl("INVENTORY_URL", env.INVENTORY_URL, "http://inventory:8080"),
+    paymentUrl: readBaseUrl("PAYMENT_URL", env.PAYMENT_URL, "http://payment:8080"),
+    httpClientTimeoutMs: timeoutMs,
+    evaluationMode: env.EVALUATION_MODE === "true",
+  };
+}

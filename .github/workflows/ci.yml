@@ -89,6 +89,15 @@ jobs:
       path: services/inventory
       image: inventory
 
+  checkout:
+    name: Checkout (TypeScript)
+    needs: changes
+    if: contains(needs.changes.outputs.services, ' checkout ')
+    uses: ./.github/workflows/ts-service.yml
+    with:
+      path: services/checkout
+      image: checkout
+
   compose:
     name: Compose
     runs-on: ubuntu-latest

@@ -100,6 +100,24 @@ updates:
     commit-message:
       prefix: "chore(inventory)"
 
+  - package-ecosystem: npm
+    directory: /services/checkout
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(checkout)"
+
+  - package-ecosystem: docker
+    directory: /services/checkout
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(checkout)"
+
   - package-ecosystem: gomod
     directory: /services/evaluation
     schedule:
