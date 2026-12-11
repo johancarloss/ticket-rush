@@ -19,7 +19,7 @@ export interface Queryable {
 export interface TransactionalQueryable extends Queryable {
   connect(): Promise<
     Queryable & {
-      release(): void;
+      release(destroy?: boolean): void;
     }
   >;
 }
@@ -602,6 +602,51 @@ export class OrderRepository {
     return result.rows.map((row) => mapOrderRow(row, seatsMap.get(String(row.order_id)) ?? []));
   }
 
+  async listRecoveryIds(
+    status: "PAYING" | "AWAITING_REFUND",
+    cutoff: Date,
+    after: string,
+    limit: number,
+  ): Promise<string[]> {
+    const { rows } = await this.db.query<{ order_id: string }>(
+      `SELECT order_id FROM checkout.orders
+       WHERE status = $1 AND updated_at <= $2 AND order_id > $3
+       ORDER BY order_id LIMIT $4`,
+      [status, cutoff, after, limit],
+    );
+    return rows.map((row) => row.order_id);
+  }
+
+  async withPaymentLock<T>(
+    orderId: string,
+    run: (client: Queryable) => Promise<T>,
+  ): Promise<T | undefined> {
+    const client = await this.db.connect();
+    let destroy = true;
+    try {
+      // Single-bigint advisory locks have a separate namespace from reservation locks.
+      const { rows } = await client.query<{ locked: boolean }>(
+        "SELECT pg_try_advisory_lock($1::bigint) AS locked",
+        [orderId],
+      );
+      if (!rows[0].locked) {
+        destroy = false;
+        return undefined;
+      }
+      try {
+        return await run(client);
+      } finally {
+        const unlocked = await client.query<{ unlocked: boolean }>(
+          "SELECT pg_advisory_unlock($1::bigint) AS unlocked",
+          [orderId],
+        );
+        destroy = !unlocked.rows[0].unlocked;
+      }
+    } finally {
+      client.release(destroy);
+    }
+  }
+
   async resetAll(): Promise<void> {
     await this.db.query(
       "TRUNCATE TABLE checkout.outbox, checkout.order_seats, checkout.orders RESTART IDENTITY CASCADE",
@@ -718,7 +763,8 @@ export class OrderRepository {
       );
     }
 
-    const client = await this.db.connect();
+    const connection = queryable ? undefined : await this.db.connect();
+    const client = queryable ?? connection!;
     try {
       await client.query("BEGIN");
       const outcome = await this.transitionStatus(
@@ -740,7 +786,7 @@ export class OrderRepository {
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
-      client.release();
+      connection?.release();
     }
   }
 

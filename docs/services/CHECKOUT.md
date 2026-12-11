@@ -73,6 +73,16 @@ O worker consulta os pendentes a cada `OUTBOX_POLL_INTERVAL_MS` (500 ms por padr
 
 Após confirmar uma compra, execute `docker compose exec redis redis-cli XRANGE tickets.issued - +` para conferir a publicação.
 
+## Recuperação de pagamentos e estornos
+
+O Checkout inicia o job de recuperação junto do servidor HTTP. A cada ciclo, o job verifica pedidos em `AWAITING_REFUND` e pedidos em `PAYING` que atingiram a idade configurada. A requisição de pagamento e o job usam a mesma trava consultiva no PostgreSQL por `order_id`. Réplicas pulam pedidos com a trava ocupada e conferem novamente o estado após adquiri-la.
+
+Para um pedido em `PAYING`, o job consulta `GET /charges?order_id=...`. Se houver uma cobrança aprovada, vende os assentos de forma idempotente e confirma o pedido pela mesma transação da outbox. Sem cobrança aprovada, libera os assentos e cancela o pedido. Falhas de consulta e resultados incertos da venda preservam o pedido para outra tentativa.
+
+Se o Inventário rejeitar a venda de um pedido pago, o Checkout registra `AWAITING_REFUND`. O job repete o estorno com a chave `refund-<order_id>`, libera os assentos ainda em hold e grava `CANCELLED` com `sale_failed`.
+
+Para testar no Compose, interrompa o Checkout durante um pagamento com `docker kill "$(docker compose ps -q checkout)"`, suba o serviço novamente e consulte o pedido depois do prazo de recuperação. Verifique `CONFIRMED` para cobrança aprovada com assentos disponíveis, ou `CANCELLED` após liberação ou estorno.
+
 ## Clientes HTTP de saída
 
 Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts) e [`PaymentClient`](../../services/checkout/src/clients/payment.ts) encapsulam as chamadas síncronas da SAGA aos contratos [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml) e [`payment.openapi.yaml`](../contracts/payment.openapi.yaml), com timeout por requisição (`HTTP_CLIENT_TIMEOUT_MS`, padrão `5000` ms) e propagação de `Idempotency-Key` para cobranças e estornos. Ambos leem o endereço base de variáveis de ambiente (`INVENTORY_URL` e `PAYMENT_URL`), permitindo apontá-los para servidores mock nos testes automatizados.
@@ -106,6 +116,8 @@ Como todas as rotas públicas do Checkout compartilham o router único `traefik.
 | `PAYMENT_URL` | `CHECKOUT_PAYMENT_URL` (`http://payment:8080`) | Endereço base do Pagamento (substituível por mock nos testes) |
 | `HTTP_CLIENT_TIMEOUT_MS` | Padrão `5000` | Timeout em milissegundos das chamadas HTTP de saída |
 | `HOLD_TTL_SECONDS` | Padrão `300` (`20` quando `EVALUATION_MODE=true`) | Tempo de reserva calculado no `hold_until` |
+| `RECOVERY_POLL_INTERVAL_MS` | Padrão `2000` | Intervalo do job de recuperação em milissegundos |
+| `RECOVERY_PAYING_AGE_SECONDS` | Padrão `10` ou duas vezes o timeout HTTP arredondado para cima, o que for maior | Idade mínima em `PAYING` para entrar no job |
 | `EVALUATION_MODE` | `${EVALUATION_MODE:-false}` | Habilita as rotas internas `/internal/evaluation/*` e regras do ADR-011 |
 | `OTEL_SERVICE_NAME` | `checkout` | Nome do serviço para instrumentação na issue #39 |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4318` | Coletor OTLP usado a partir da issue #39 |
