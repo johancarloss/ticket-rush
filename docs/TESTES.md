@@ -96,6 +96,19 @@ O script obtém tokens reais do Keycloak e cria um evento novo pelo Traefik. Con
 
 ## Resiliência
 
+| # | Falha injetada | Como | Resultado esperado | Métrica | Origem | Responsável | Issue |
+|---|---|---|---|---|---|---|---|
+| R1 | Checkout cai no meio da carga | `docker kill` numa réplica e subir de novo | Todo pedido termina CONFIRMED ou CANCELLED; nenhuma cobrança dupla no Pagamento | Pedidos por estado depois do job de recuperação; cobranças por pedido | ADR-001 | Bruno | #55 |
+| R2 | Pagamento recusando 20% | Simulação do Pagamento (#30) | Nenhum assento preso; recusados liberados na hora | Assentos em hold sem pedido ativo | ADR-001 | Diego | #56 |
+| R3 | Pagamento fora com estornos pendentes | Pagamento no modo "cobra e responde erro", depois `docker stop` e `start` | Todo pedido em AWAITING_REFUND termina CANCELLED, com um estorno só | Tempo até zerar AWAITING_REFUND; alerta do Grafana disparando | ADR-001, Proposta (2) | Diego | #56 |
+| R4 | Pagamento lento | Latência de 5 s na simulação | O Circuit Breaker abre e o Checkout responde rápido; pedidos ficam em PAYING e o job termina depois | p95 do Checkout com o circuito aberto | C4 nível 2, ADR-008 (#38) | Bruno | #38 |
+| R5 | Notificação fora durante as compras | `docker stop` na Notificação, 100 compras, `start` | Os 100 e-mails saem quando ela volta; a compra não é afetada | E-mails enviados; atraso entre `occurred_at` e o envio | ADR-006, Proposta (3) | Diego | #56 |
+| R6 | Mensagem que sempre falha | Fazer a Notificação falhar sempre para um pedido | Vai para `tickets.issued.dead` depois de 3 tentativas; as outras seguem | Tamanho da DLQ; mensagens processadas | ADR-006, Proposta (3) | Diego | #41 |
+| R7 | Redis fora durante a carga | `docker stop redis` com o C2 rodando, depois `start` | Ver a [divergência abaixo](#divergência-com-o-adr-006). Mapa continua respondendo direto do Postgres; nenhum evento se perde depois que ele volta | p95 do mapa sem cache; eventos na outbox antes e depois | ADR-006, C4 nível 2 | Luís | #57 |
+| R8 | Uma réplica do Guard cai | `docker kill` numa réplica com carga | Sem erro perceptível | Taxa de 5xx no Traefik | ADR-002 | Johan | #58 |
+| R9 | As duas réplicas do Guard caem | `docker kill` nas duas | Compra bloqueada (fail-closed); mapa de assentos continua funcionando | Códigos por rota no Traefik | ADR-002 | Johan | #58 |
+| R10 | Keycloak cai | `docker stop keycloak` com carga | Compradores já logados continuam comprando (o Guard tem as chaves em memória); novos logins falham | Decisões do Guard; erros no login | ADR-007 | Johan | #58 |
+
 ### R1 automatizado (#55)
 
 Em um Compose local descartável, inicie os mesmos serviços da compra ponta a ponta com `EVALUATION_MODE=true` e `GUARD_RATE_LIMIT_PER_SECOND=10000`. Esse limite permite dirigir a carga de teste pelo Traefik com um token de laboratório. O Checkout recebe uma identidade de avaliação por comprador, independentemente do token compartilhado.
@@ -109,19 +122,6 @@ Por padrão, 2.000 compradores de avaliação disputam os 500 assentos de um eve
 A [consulta de invariantes](../scripts/checkout/crash-invariants.sql) restringe a leitura ao evento do teste. Ela usa o estado efetivo para reservas expiradas, conforme a API, e verifica estados finais, cobranças duplicadas e correspondência entre pedidos confirmados e vendas no Inventário. A saída JSON mede o tempo do kill à confirmação do pedido já cobrado e o tempo até todos os pedidos chegarem a um estado final. O workflow **Checkout integration** guarda esse resultado no resumo da execução.
 
 Essa rodada de R1 mede recuperação sob carga em ambiente isolado. C2 (#54) mede o pico com contas reais de carga e coleta latência e vazão do sistema.
-
-| # | Falha injetada | Como | Resultado esperado | Métrica | Origem | Responsável | Issue |
-|---|---|---|---|---|---|---|---|
-| R1 | Checkout cai no meio da carga | `docker kill` numa réplica e subir de novo | Todo pedido termina CONFIRMED ou CANCELLED; nenhuma cobrança dupla no Pagamento | Pedidos por estado depois do job de recuperação; cobranças por pedido | ADR-001 | Bruno | #55 |
-| R2 | Pagamento recusando 20% | Simulação do Pagamento (#30) | Nenhum assento preso; recusados liberados na hora | Assentos em hold sem pedido ativo | ADR-001 | Diego | #56 |
-| R3 | Pagamento fora com estornos pendentes | Pagamento no modo "cobra e responde erro", depois `docker stop` e `start` | Todo pedido em AWAITING_REFUND termina CANCELLED, com um estorno só | Tempo até zerar AWAITING_REFUND; alerta do Grafana disparando | ADR-001, Proposta (2) | Diego | #56 |
-| R4 | Pagamento lento | Latência de 5 s na simulação | O Circuit Breaker abre e o Checkout responde rápido; pedidos ficam em PAYING e o job termina depois | p95 do Checkout com o circuito aberto | C4 nível 2, ADR-008 (#38) | Bruno | #38 |
-| R5 | Notificação fora durante as compras | `docker stop` na Notificação, 100 compras, `start` | Os 100 e-mails saem quando ela volta; a compra não é afetada | E-mails enviados; atraso entre `occurred_at` e o envio | ADR-006, Proposta (3) | Diego | #56 |
-| R6 | Mensagem que sempre falha | Fazer a Notificação falhar sempre para um pedido | Vai para `tickets.issued.dead` depois de 3 tentativas; as outras seguem | Tamanho da DLQ; mensagens processadas | ADR-006, Proposta (3) | Diego | #41 |
-| R7 | Redis fora durante a carga | `docker stop redis` com o C2 rodando, depois `start` | Ver a [divergência abaixo](#divergência-com-o-adr-006). Mapa continua respondendo direto do Postgres; nenhum evento se perde depois que ele volta | p95 do mapa sem cache; eventos na outbox antes e depois | ADR-006, C4 nível 2 | Luís | #57 |
-| R8 | Uma réplica do Guard cai | `docker kill` numa réplica com carga | Sem erro perceptível | Taxa de 5xx no Traefik | ADR-002 | Johan | #58 |
-| R9 | As duas réplicas do Guard caem | `docker kill` nas duas | Compra bloqueada (fail-closed); mapa de assentos continua funcionando | Códigos por rota no Traefik | ADR-002 | Johan | #58 |
-| R10 | Keycloak cai | `docker stop keycloak` com carga | Compradores já logados continuam comprando (o Guard tem as chaves em memória); novos logins falham | Decisões do Guard; erros no login | ADR-007 | Johan | #58 |
 
 ### Divergência com o ADR-006
 

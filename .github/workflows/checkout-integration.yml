@@ -40,6 +40,7 @@ jobs:
       - name: Verify purchase, decline and seat limit
         run: node --env-file=.env scripts/checkout/purchase-e2e.mjs
       - name: Verify Checkout restart under load
+        shell: bash
         env:
           CHECKOUT_CRASH_CONFIRM: local
         run: node --env-file=.env scripts/checkout/crash-under-load.mjs | tee -a "$GITHUB_STEP_SUMMARY"

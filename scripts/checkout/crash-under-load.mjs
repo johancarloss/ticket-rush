@@ -50,7 +50,9 @@ async function retry(run) {
     } catch (error) {
       if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
     }
-    if (result && !transient.has(result.status)) return result;
+    // Traefik has no matching Checkout router while its only container is down.
+    const routeNotReady = result?.status === 404 && typeof result.data === "string";
+    if (result && !routeNotReady && !transient.has(result.status)) return result;
     await sleep(250);
   } while (performance.now() < deadline);
   throw new Error("Purchase request failed to recover after retries");
