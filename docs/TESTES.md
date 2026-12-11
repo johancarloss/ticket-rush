@@ -102,7 +102,7 @@ O C2 também é a carga de fundo dos testes de resiliência: as falhas da próxi
 
 O ADR-006 diz que, com o Redis fora, "a compra é bloqueada". Isso deixou de ser verdade com o rate limit (#71): o Guard passou a deixar a requisição passar quando não consegue contar (fail-open, justificativa no [GUARD.md](infra/GUARD.md#se-o-redis-cair-deixa-passar-fail-open)), e o Inventário e o Checkout guardam o que importa no Postgres. Com o Redis fora, então, a compra deve **continuar**: o mapa fica mais lento sem o cache, o `TicketIssued` espera na outbox e sai quando o Redis voltar, e o limite por conta fica desligado nesse intervalo, com o limite de 4 assentos do Checkout segurando o cambista.
 
-O R7 mede esse comportamento. Se o grupo concordar com ele, a decisão vira um ADR que substitui esse trecho do ADR-006 (a regra do repositório é não editar ADR aceito).
+A decisão foi registrada no [ADR-013](adr/0013-REDIS-FORA-NAO-BLOQUEIA-A-COMPRA.md), que substitui esse trecho do ADR-006 (a regra do repositório é não editar ADR aceito).
 
 ## Segurança
 
