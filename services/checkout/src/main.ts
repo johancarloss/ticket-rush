@@ -7,6 +7,7 @@ import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import { runMigrations } from "./migrate.js";
 import { OrderRepository } from "./orders-repository.js";
+import { OutboxPublisher } from "./outbox.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -45,6 +46,7 @@ async function start(): Promise<void> {
   });
 
   let server: ReturnType<typeof createAppServer>;
+  let outboxPublisher: OutboxPublisher | undefined;
 
   try {
     await pool.query("SELECT 1");
@@ -58,12 +60,19 @@ async function start(): Promise<void> {
     });
 
     const orderRepository = new OrderRepository(pool);
+    outboxPublisher = new OutboxPublisher({
+      db: pool,
+      redis,
+      logger,
+      pollIntervalMs: config.outboxPollIntervalMs,
+    });
 
     server = createAppServer({
       logger,
       orderRepository,
       inventoryClient,
       paymentClient,
+      outboxPublisher,
       evaluationMode: config.evaluationMode,
       holdTtlSeconds: config.holdTtlSeconds,
     });
@@ -85,6 +94,8 @@ async function start(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+
+  outboxPublisher.start();
 
   logger.info("checkout listening", {
     port: config.port,
@@ -110,7 +121,10 @@ async function start(): Promise<void> {
 
       try {
         await closeServer(server);
-        await Promise.all([pool.end(), redis.quit()]);
+        await outboxPublisher?.stop();
+        const closeRedis =
+          redis.status === "ready" ? redis.quit() : Promise.resolve(redis.disconnect());
+        await Promise.all([pool.end(), closeRedis]);
         logger.info("checkout stopped");
       } catch (error) {
         logger.error("checkout shutdown failed", { error: errorMessage(error) });

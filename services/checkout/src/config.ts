@@ -6,6 +6,7 @@ export interface CheckoutConfig {
   paymentUrl: string;
   httpClientTimeoutMs: number;
   holdTtlSeconds: number;
+  outboxPollIntervalMs: number;
   evaluationMode: boolean;
 }
 
@@ -49,6 +50,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     throw new Error("HOLD_TTL_SECONDS must be an integer between 1 and 3600");
   }
 
+  const outboxPollIntervalMs = Number(env.OUTBOX_POLL_INTERVAL_MS ?? "500");
+  if (!Number.isInteger(outboxPollIntervalMs) || outboxPollIntervalMs < 20 || outboxPollIntervalMs > 60000) {
+    throw new Error("OUTBOX_POLL_INTERVAL_MS must be an integer between 20 and 60000");
+  }
+
   return {
     port: readPort(env.PORT),
     databaseUrl,
@@ -57,6 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     paymentUrl: readBaseUrl("PAYMENT_URL", env.PAYMENT_URL, "http://payment:8080"),
     httpClientTimeoutMs: timeoutMs,
     holdTtlSeconds,
+    outboxPollIntervalMs,
     evaluationMode,
   };
 }

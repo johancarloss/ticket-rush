@@ -603,7 +603,9 @@ export class OrderRepository {
   }
 
   async resetAll(): Promise<void> {
-    await this.db.query("TRUNCATE TABLE checkout.order_seats, checkout.orders RESTART IDENTITY CASCADE");
+    await this.db.query(
+      "TRUNCATE TABLE checkout.outbox, checkout.order_seats, checkout.orders RESTART IDENTITY CASCADE",
+    );
   }
 
   /**

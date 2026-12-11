@@ -1,15 +1,46 @@
 /**
- * In-memory SQL adapter that executes OrderRepository's SQL statements with serialized
- * transaction-level locking (`BEGIN`..`COMMIT`), faithfully reproducing PostgreSQL's
- * `pg_advisory_xact_lock` and conditional `UPDATE ... WHERE order_id = $1 AND status = $2`
- * while letting external HTTP I/O run concurrently outside transactions.
+ * In-memory SQL adapter that executes OrderRepository and Outbox SQL statements
+ * with serialized transaction-level locking (`BEGIN`..`COMMIT`) and full state rollback on
+ * `ROLLBACK`, faithfully reproducing PostgreSQL's transactional guarantees.
  */
 export class SerializedMemoryOrderDb {
   constructor() {
     this.nextId = 1;
+    this.nextOutboxId = 1;
     this.orders = new Map();
     this.seats = new Map();
+    this.outbox = new Map();
     this.lockChain = Promise.resolve();
+  }
+
+  snapshot() {
+    const ordersCopy = new Map();
+    for (const [k, v] of this.orders.entries()) {
+      ordersCopy.set(k, { ...v });
+    }
+    const seatsCopy = new Map();
+    for (const [k, list] of this.seats.entries()) {
+      seatsCopy.set(k, list.map((s) => ({ ...s })));
+    }
+    const outboxCopy = new Map();
+    for (const [k, v] of this.outbox.entries()) {
+      outboxCopy.set(k, { ...v });
+    }
+    return {
+      nextId: this.nextId,
+      nextOutboxId: this.nextOutboxId,
+      orders: ordersCopy,
+      seats: seatsCopy,
+      outbox: outboxCopy,
+    };
+  }
+
+  restore(snap) {
+    this.nextId = snap.nextId;
+    this.nextOutboxId = snap.nextOutboxId;
+    this.orders = snap.orders;
+    this.seats = snap.seats;
+    this.outbox = snap.outbox;
   }
 
   acquireLock() {
@@ -29,16 +60,31 @@ export class SerializedMemoryOrderDb {
 
   async connect() {
     let releaseTx = null;
+    let txSnapshot = null;
     return {
       query: async (text, values = []) => {
         const normalized = text.replace(/\s+/g, " ").trim();
         if (normalized === "BEGIN") {
           if (!releaseTx) {
             releaseTx = await this.acquireLock();
+            txSnapshot = this.snapshot();
           }
           return { rows: [], rowCount: 0 };
         }
-        if (normalized === "COMMIT" || normalized === "ROLLBACK") {
+        if (normalized === "COMMIT") {
+          const rel = releaseTx;
+          releaseTx = null;
+          txSnapshot = null;
+          if (rel) {
+            rel();
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (normalized === "ROLLBACK") {
+          if (txSnapshot) {
+            this.restore(txSnapshot);
+            txSnapshot = null;
+          }
           const rel = releaseTx;
           releaseTx = null;
           if (rel) {
@@ -55,6 +101,7 @@ export class SerializedMemoryOrderDb {
         if (releaseTx) {
           const rel = releaseTx;
           releaseTx = null;
+          txSnapshot = null;
           rel();
         }
       },
@@ -76,11 +123,59 @@ export class SerializedMemoryOrderDb {
       return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
     }
 
-    if (normalized.startsWith("TRUNCATE TABLE checkout.order_seats, checkout.orders")) {
+    if (normalized.startsWith("TRUNCATE TABLE checkout.")) {
       this.orders.clear();
       this.seats.clear();
+      this.outbox.clear();
       this.nextId = 1;
+      this.nextOutboxId = 1;
       return { rows: [], rowCount: 0 };
+    }
+
+    if (normalized.startsWith("INSERT INTO checkout.outbox")) {
+      const [message_id, order_id, stream_name, payload, created_at] = values;
+      for (const existing of this.outbox.values()) {
+        if (String(existing.order_id) === String(order_id) || existing.message_id === message_id) {
+          const err = new Error("duplicate outbox row");
+          err.code = "23505";
+          throw err;
+        }
+      }
+      const id = String(this.nextOutboxId++);
+      const row = {
+        outbox_id: id,
+        message_id,
+        order_id: String(order_id),
+        stream_name,
+        payload,
+        created_at,
+        published_at: null,
+      };
+      this.outbox.set(id, row);
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (normalized.includes("FROM checkout.outbox WHERE published_at IS NULL")) {
+      const limit = Number(values[0] ?? 100);
+      const rows = [...this.outbox.values()]
+        .filter((r) => r.published_at === null)
+        .sort((a, b) => Number(a.outbox_id) - Number(b.outbox_id))
+        .slice(0, limit)
+        .map((r) => ({ ...r }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (normalized.startsWith("UPDATE checkout.outbox SET published_at = $2")) {
+      const [ids, publishedAt] = values;
+      let count = 0;
+      for (const id of ids.map(String)) {
+        const row = this.outbox.get(id);
+        if (row) {
+          row.published_at = publishedAt;
+          count += 1;
+        }
+      }
+      return { rows: [], rowCount: count };
     }
 
     if (normalized.startsWith("INSERT INTO checkout.orders")) {

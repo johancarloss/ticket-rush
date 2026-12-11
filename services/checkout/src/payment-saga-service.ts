@@ -8,12 +8,19 @@ import {
   type OrderRepository,
   type Queryable,
 } from "./orders-repository.js";
+import {
+  buildTicketIssuedEvent,
+  insertOutboxTicketIssued,
+  type OutboxPublisher,
+  type TicketIssuedEvent,
+} from "./outbox.js";
 import type { HttpOutcome } from "./reservation-service.js";
 
 export interface PayOrderRequestContext {
   orderId: string;
   authenticatedUserId: string;
   idempotencyKey?: string;
+  traceparent?: string;
   rawBody: unknown;
   forwardHeaders?: Record<string, string>;
 }
@@ -25,8 +32,8 @@ export interface PaymentSagaServiceOptions {
   logger: Logger;
   evaluationMode: boolean;
   holdTtlSeconds: number;
-  onOrderConfirmedInTx?: (client: Queryable, confirmedOrder: OrderRecord) => Promise<void>;
-  afterOrderConfirmed?: () => void;
+  outboxPublisher?: OutboxPublisher;
+  writeOutboxEvent?: (client: Queryable, event: TicketIssuedEvent) => Promise<void>;
 }
 
 interface ParsedPayBody {
@@ -161,11 +168,9 @@ export class PaymentSagaService {
   private readonly logger: Logger;
   private readonly evaluationMode: boolean;
   private readonly holdTtlSeconds: number;
-  private readonly onOrderConfirmedInTx?: (
-    client: Queryable,
-    confirmedOrder: OrderRecord,
-  ) => Promise<void>;
-  private readonly afterOrderConfirmed?: () => void;
+  private readonly outboxPublisher?: OutboxPublisher;
+  private readonly writeOutboxEvent: (client: Queryable, event: TicketIssuedEvent) => Promise<void>;
+  private readonly eventNameCache = new Map<string, string>();
 
   constructor(options: PaymentSagaServiceOptions) {
     this.orderRepository = options.orderRepository;
@@ -174,8 +179,28 @@ export class PaymentSagaService {
     this.logger = options.logger;
     this.evaluationMode = options.evaluationMode;
     this.holdTtlSeconds = options.holdTtlSeconds;
-    this.onOrderConfirmedInTx = options.onOrderConfirmedInTx;
-    this.afterOrderConfirmed = options.afterOrderConfirmed;
+    this.outboxPublisher = options.outboxPublisher;
+    this.writeOutboxEvent = options.writeOutboxEvent ?? insertOutboxTicketIssued;
+  }
+
+  private async resolveEventName(order: OrderRecord, forwardHeaders?: Record<string, string>): Promise<string> {
+    if (order.eventName && order.eventName.trim().length > 0) {
+      return order.eventName.trim();
+    }
+    const cached = this.eventNameCache.get(order.eventId);
+    if (cached) {
+      return cached;
+    }
+    try {
+      const event = await this.inventoryClient.getEvent(order.eventId, forwardHeaders);
+      if (event.name && event.name.trim().length > 0) {
+        this.eventNameCache.set(order.eventId, event.name.trim());
+        return event.name.trim();
+      }
+    } catch {
+      // Fallback to eventId when event lookup is unavailable or mocked without GET /api/events/{id}.
+    }
+    return order.eventId;
   }
 
   async payOrder(ctx: PayOrderRequestContext): Promise<HttpOutcome> {
@@ -384,13 +409,21 @@ export class PaymentSagaService {
       };
     }
 
+    const eventName = await this.resolveEventName(payingOrder, ctx.forwardHeaders);
+
     const confirmed = await this.orderRepository.confirmOrder(payingOrder.orderId, {
       paymentChargeId: charge.id,
-      withinTransaction: this.onOrderConfirmedInTx,
+      withinTransaction: async (client, confirmedOrder) => {
+        const ticketEvent = buildTicketIssuedEvent(confirmedOrder, {
+          eventName,
+          traceparent: ctx.traceparent,
+        });
+        await this.writeOutboxEvent(client, ticketEvent);
+      },
     });
 
-    if (confirmed.applied && this.afterOrderConfirmed) {
-      this.afterOrderConfirmed();
+    if (confirmed.applied) {
+      this.outboxPublisher?.nudge();
     }
 
     const finalOrder = confirmed.applied ? confirmed.order : payingOrder;
