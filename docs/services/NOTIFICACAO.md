@@ -131,7 +131,7 @@ set -a; . ./.env; set +a
 docker compose up -d postgres
 docker run --rm --network ticket-rush_data -v "$PWD/services/notification:/src" -w /src \
   -e NOTIFICATION_TEST_DATABASE_URL="postgres://notification_svc:${NOTIFICATION_DB_PASSWORD}@postgres:5432/ticketrush" \
-  golang:1.27.4-alpine go test -v -run 'RepeatedOrder|ConcurrentClaims|ReleaseOrder' ./...
+  golang:1.27.5-alpine go test -v -run 'RepeatedOrder|ConcurrentClaims|ReleaseOrder' ./...
 ```
 
 No Compose, de ponta a ponta com o Mailpit:
