@@ -65,6 +65,7 @@ async function start(): Promise<void> {
       inventoryClient,
       paymentClient,
       evaluationMode: config.evaluationMode,
+      holdTtlSeconds: config.holdTtlSeconds,
     });
 
     await new Promise<void>((resolve, reject) => {

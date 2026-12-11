@@ -5,6 +5,8 @@ import {
   type OrderStatus,
 } from "./state-machine.js";
 
+export const MAX_SEATS_PER_BUYER_PER_EVENT = 4;
+
 export interface QueryResultLike<R> {
   rows: R[];
   rowCount: number | null;
@@ -42,6 +44,24 @@ export interface CreateOrderRecordInput {
   seats: OrderSeatInput[];
   now?: Date;
 }
+
+export interface ClaimReservationInput {
+  eventId: string;
+  userId: string;
+  buyerEmail: string | null;
+  idempotencyKey: string;
+  requestFingerprint: string;
+  seatIds: string[];
+  holdUntil: Date;
+  maxSeatsPerBuyer?: number;
+  now?: Date;
+}
+
+export type ClaimReservationOutcome =
+  | { kind: "created"; order: OrderRecord }
+  | { kind: "existing"; order: OrderRecord }
+  | { kind: "key_reused" }
+  | { kind: "seat_limit"; order: OrderRecord };
 
 export interface OrderSeatRecord {
   seatId: string;
@@ -264,6 +284,66 @@ export class OrderRepository {
     return seatsByOrder;
   }
 
+  private async insertOrderWithSeats(
+    client: Queryable,
+    input: CreateOrderRecordInput,
+    now: Date,
+  ): Promise<OrderRecord> {
+    const orderRes = await client.query<OrderRow>(
+      `INSERT INTO checkout.orders (
+         event_id,
+         event_name,
+         user_id,
+         buyer_email,
+         idempotency_key,
+         request_fingerprint,
+         status,
+         cancel_reason,
+         held,
+         total_cents,
+         currency,
+         hold_until,
+         created_at,
+         updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'BRL', $11, $12, $12)
+       RETURNING ${ORDER_COLUMNS}`,
+      [
+        input.eventId,
+        input.eventName ?? null,
+        input.userId,
+        input.buyerEmail ?? null,
+        input.idempotencyKey,
+        input.requestFingerprint,
+        input.status,
+        input.cancelReason ?? null,
+        input.held,
+        input.totalCents,
+        input.holdUntil,
+        now,
+      ],
+    );
+
+    const orderRow = orderRes.rows[0];
+    const seats: OrderSeatRecord[] = [];
+    for (let i = 0; i < input.seats.length; i += 1) {
+      const seat = input.seats[i];
+      const priceCents = seat.priceCents ?? 0;
+      await client.query(
+        `INSERT INTO checkout.order_seats (order_id, seat_id, position, price_cents)
+         VALUES ($1, $2, $3, $4)`,
+        [orderRow.order_id, seat.seatId, i, priceCents],
+      );
+      seats.push({
+        seatId: seat.seatId,
+        position: i,
+        priceCents,
+      });
+    }
+
+    return mapOrderRow(orderRow, seats);
+  }
+
   async createOrder(input: CreateOrderRecordInput): Promise<OrderRecord> {
     if (input.status === "CANCELLED" && !input.cancelReason) {
       throw new Error("CANCELLED order requires cancelReason");
@@ -276,66 +356,194 @@ export class OrderRepository {
     const client = await this.db.connect();
     try {
       await client.query("BEGIN");
-      const orderRes = await client.query<OrderRow>(
-        `INSERT INTO checkout.orders (
-           event_id,
-           event_name,
-           user_id,
-           buyer_email,
-           idempotency_key,
-           request_fingerprint,
-           status,
-           cancel_reason,
-           held,
-           total_cents,
-           currency,
-           hold_until,
-           created_at,
-           updated_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'BRL', $11, $12, $12)
-         RETURNING ${ORDER_COLUMNS}`,
-        [
-          input.eventId,
-          input.eventName ?? null,
-          input.userId,
-          input.buyerEmail ?? null,
-          input.idempotencyKey,
-          input.requestFingerprint,
-          input.status,
-          input.cancelReason ?? null,
-          input.held,
-          input.totalCents,
-          input.holdUntil,
-          now,
-        ],
-      );
-
-      const orderRow = orderRes.rows[0];
-      const seats: OrderSeatRecord[] = [];
-      for (let i = 0; i < input.seats.length; i += 1) {
-        const seat = input.seats[i];
-        const priceCents = seat.priceCents ?? 0;
-        await client.query(
-          `INSERT INTO checkout.order_seats (order_id, seat_id, position, price_cents)
-           VALUES ($1, $2, $3, $4)`,
-          [orderRow.order_id, seat.seatId, i, priceCents],
-        );
-        seats.push({
-          seatId: seat.seatId,
-          position: i,
-          priceCents,
-        });
-      }
-
+      const created = await this.insertOrderWithSeats(client, input, now);
       await client.query("COMMIT");
-      return mapOrderRow(orderRow, seats);
+      return created;
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Atomically enforces idempotency (`user_id`, `idempotency_key`) AND the 4-seat-per-buyer-per-event
+   * limit in PostgreSQL before calling Inventory ("grava antes de agir", ADR-001 & ADR-011).
+   * Uses `pg_advisory_xact_lock` on `(user_id, idempotency_key)` and `(user_id, event_id)` in
+   * deterministic order so two simultaneous requests from the same buyer cannot exceed 4 seats
+   * even when the buyer had zero prior rows in `checkout.orders`.
+   */
+  async claimOrderReservation(input: ClaimReservationInput): Promise<ClaimReservationOutcome> {
+    const now = input.now ?? new Date();
+    const maxSeats = input.maxSeatsPerBuyer ?? MAX_SEATS_PER_BUYER_PER_EVENT;
+    const client = await this.db.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      // Lock user's idempotency key and user's event quota in fixed order to avoid deadlocks.
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        [`idem:${input.userId}`, input.idempotencyKey],
+      );
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        [`quota:${input.userId}`, input.eventId],
+      );
+
+      const existingRes = await client.query<OrderRow>(
+        `SELECT ${ORDER_COLUMNS}
+         FROM checkout.orders
+         WHERE user_id = $1 AND idempotency_key = $2`,
+        [input.userId, input.idempotencyKey],
+      );
+
+      if (existingRes.rows.length > 0) {
+        const existingRow = existingRes.rows[0];
+        if (existingRow.request_fingerprint !== input.requestFingerprint) {
+          await client.query("COMMIT");
+          return { kind: "key_reused" };
+        }
+        const seatsMap = await this.loadSeatsForOrders(client, [existingRow.order_id]);
+        await client.query("COMMIT");
+        return {
+          kind: "existing",
+          order: mapOrderRow(existingRow, seatsMap.get(String(existingRow.order_id)) ?? []),
+        };
+      }
+
+      const activeCountRes = await client.query<{ active_seats: string | number }>(
+        `SELECT COUNT(os.seat_id) AS active_seats
+         FROM checkout.orders o
+         JOIN checkout.order_seats os ON os.order_id = o.order_id
+         WHERE o.user_id = $1
+           AND o.event_id = $2
+           AND (
+             o.status IN ('CONFIRMED', 'PAYING')
+             OR (o.status = 'RESERVED' AND (o.hold_until IS NULL OR o.hold_until > $3))
+           )`,
+        [input.userId, input.eventId, now],
+      );
+
+      const activeSeats = Number(activeCountRes.rows[0]?.active_seats ?? 0);
+      if (activeSeats + input.seatIds.length > maxSeats) {
+        const rejected = await this.insertOrderWithSeats(
+          client,
+          {
+            eventId: input.eventId,
+            userId: input.userId,
+            buyerEmail: input.buyerEmail,
+            idempotencyKey: input.idempotencyKey,
+            requestFingerprint: input.requestFingerprint,
+            status: "CANCELLED",
+            cancelReason: "seat_limit",
+            held: false,
+            totalCents: 0,
+            holdUntil: null,
+            seats: input.seatIds.map((seatId) => ({ seatId, priceCents: 0 })),
+          },
+          now,
+        );
+        await client.query("COMMIT");
+        return { kind: "seat_limit", order: rejected };
+      }
+
+      const claimed = await this.insertOrderWithSeats(
+        client,
+        {
+          eventId: input.eventId,
+          userId: input.userId,
+          buyerEmail: input.buyerEmail,
+          idempotencyKey: input.idempotencyKey,
+          requestFingerprint: input.requestFingerprint,
+          status: "RESERVED",
+          held: false,
+          totalCents: 0,
+          holdUntil: input.holdUntil,
+          seats: input.seatIds.map((seatId) => ({ seatId, priceCents: 0 })),
+        },
+        now,
+      );
+
+      await client.query("COMMIT");
+      return { kind: "created", order: claimed };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async finalizeOrderHold(
+    orderId: string,
+    pricedSeats: Array<{ seatId: string; priceCents: number }>,
+    holdUntil: Date,
+    now: Date = new Date(),
+  ): Promise<OrderRecord> {
+    const totalCents = pricedSeats.reduce((sum, seat) => sum + seat.priceCents, 0);
+    const client = await this.db.connect();
+    try {
+      await client.query("BEGIN");
+      for (const seat of pricedSeats) {
+        await client.query(
+          `UPDATE checkout.order_seats
+           SET price_cents = $3
+           WHERE order_id = $1 AND seat_id = $2`,
+          [orderId, seat.seatId, seat.priceCents],
+        );
+      }
+
+      const orderRes = await client.query<OrderRow>(
+        `UPDATE checkout.orders
+         SET held = TRUE,
+             total_cents = $2,
+             hold_until = $3,
+             updated_at = $4
+         WHERE order_id = $1
+         RETURNING ${ORDER_COLUMNS}`,
+        [orderId, totalCents, holdUntil, now],
+      );
+
+      if (orderRes.rows.length === 0) {
+        throw new Error(`order ${orderId} disappeared before hold finalization`);
+      }
+
+      const seatsMap = await this.loadSeatsForOrders(client, [orderId]);
+      await client.query("COMMIT");
+      return mapOrderRow(orderRes.rows[0], seatsMap.get(orderId) ?? []);
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async cancelUnheldReservation(
+    orderId: string,
+    cancelReason: "seat_unavailable" | "seat_limit",
+    now: Date = new Date(),
+  ): Promise<void> {
+    await this.db.query(
+      `UPDATE checkout.orders
+       SET status = 'CANCELLED',
+           cancel_reason = $2,
+           held = FALSE,
+           hold_until = NULL,
+           updated_at = $3
+       WHERE order_id = $1 AND status = 'RESERVED'`,
+      [orderId, cancelReason, now],
+    );
+  }
+
+  async deleteUnheldOrder(orderId: string): Promise<void> {
+    await this.db.query(
+      `DELETE FROM checkout.orders
+       WHERE order_id = $1 AND held = FALSE`,
+      [orderId],
+    );
   }
 
   async findById(orderId: string, queryable: Queryable = this.db): Promise<OrderRecord | null> {
@@ -400,8 +608,6 @@ export class OrderRepository {
 
   /**
    * Conditional state transition (`UPDATE ... WHERE order_id = $1 AND status = $2`, ADR-001 rule 3).
-   * Rejects forbidden ADR-001 edges upfront and guarantees that under concurrent calls (such as two
-   * simultaneous `pay` requests on a `RESERVED` order) at most one transition succeeds.
    */
   async transitionStatus(
     orderId: string,
