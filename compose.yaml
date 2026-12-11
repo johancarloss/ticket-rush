@@ -352,6 +352,72 @@ services:
       - traefik.http.routers.inventory-organizer.service=inventory
       - traefik.http.services.inventory.loadbalancer.server.port=8080
 
+  checkout:
+    build: ./services/checkout
+    image: ticket-rush/checkout:dev
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://checkout_svc:${CHECKOUT_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_URL: ${CHECKOUT_REDIS_URL:-redis://redis:6379}
+      INVENTORY_URL: ${CHECKOUT_INVENTORY_URL:-http://inventory:8080}
+      PAYMENT_URL: ${CHECKOUT_PAYMENT_URL:-http://payment:8080}
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
+      OTEL_SERVICE_NAME: checkout
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.checkout.rule=PathPrefix(`/api/orders`)
+      - traefik.http.routers.checkout.entrypoints=web
+      - traefik.http.routers.checkout.middlewares=buyer-auth@file
+      - traefik.http.routers.checkout.service=checkout
+      - traefik.http.services.checkout.loadbalancer.server.port=8080
+
+  # Second slot of the Checkout service, started only during a deploy (scripts/deploy.sh, ADR-009).
+  checkout-green:
+    profiles: ["deploy"]
+    build: ./services/checkout
+    image: ${CHECKOUT_GREEN_IMAGE:-ticket-rush/checkout:green}
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://checkout_svc:${CHECKOUT_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_URL: ${CHECKOUT_REDIS_URL:-redis://redis:6379}
+      INVENTORY_URL: ${CHECKOUT_INVENTORY_URL:-http://inventory:8080}
+      PAYMENT_URL: ${CHECKOUT_PAYMENT_URL:-http://payment:8080}
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
+      OTEL_SERVICE_NAME: checkout
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.checkout-green.loadbalancer.server.port=8080
+
   # Observability (ADR-010). The three panels are published only on 127.0.0.1, like the Traefik dashboard.
   prometheus:
     image: prom/prometheus:v3.15.1

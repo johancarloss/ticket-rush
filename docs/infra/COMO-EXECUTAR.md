@@ -83,5 +83,5 @@ Isso apaga todos os dados do Postgres, do Redis e do Keycloak.
 | Pagamento | [PAGAMENTO.md](../services/PAGAMENTO.md) |
 | Estatísticas | [ESTATISTICAS.md](../services/ESTATISTICAS.md) |
 | Inventário | [INVENTARIO.md](../services/INVENTARIO.md) |
-
-O Checkout ainda não está no Compose.
+| Checkout | [CHECKOUT.md](../services/CHECKOUT.md) |
+| Segundo slot do Checkout (só durante um deploy, perfil `deploy`) | [DEPLOY.md](DEPLOY.md) |
