@@ -6,6 +6,7 @@ import { PaymentClient } from "./clients/payment.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import { runMigrations } from "./migrate.js";
+import { OrderRepository } from "./orders-repository.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -56,8 +57,11 @@ async function start(): Promise<void> {
       logger.info("database migration", { message });
     });
 
+    const orderRepository = new OrderRepository(pool);
+
     server = createAppServer({
       logger,
+      orderRepository,
       inventoryClient,
       paymentClient,
       evaluationMode: config.evaluationMode,

@@ -2,9 +2,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { InventoryClient } from "./clients/inventory.js";
 import type { PaymentClient } from "./clients/payment.js";
 import type { Logger } from "./logger.js";
+import {
+  toEvaluationOrderDto,
+  toPublicOrderDto,
+  type OrderRepository,
+} from "./orders-repository.js";
 
 export interface AppDependencies {
   logger: Logger;
+  orderRepository?: OrderRepository;
   inventoryClient?: InventoryClient;
   paymentClient?: PaymentClient;
   evaluationMode?: boolean;
@@ -56,7 +62,12 @@ function requireBuyerId(request: IncomingMessage, route: string): string | Route
   return userId;
 }
 
-function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): RouteResult {
+async function handle(
+  request: IncomingMessage,
+  url: URL,
+  deps: AppDependencies,
+  evaluationMode: boolean,
+): Promise<RouteResult> {
   const { pathname } = url;
 
   if (request.method === "GET" && pathname === "/health") {
@@ -69,11 +80,16 @@ function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): Ro
       if (typeof auth !== "string") {
         return auth;
       }
+      const eventId = url.searchParams.get("event_id")?.trim() || undefined;
+      const orders = deps.orderRepository
+        ? await deps.orderRepository.listByUser(auth, eventId)
+        : [];
+      const now = new Date();
       return {
         status: 200,
         route: "/api/orders",
         userId: auth,
-        body: { orders: [] },
+        body: { orders: orders.map((order) => toPublicOrderDto(order, now)) },
       };
     }
 
@@ -89,7 +105,7 @@ function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): Ro
         userId: auth,
         body: {
           error: "not_implemented",
-          message: "order reservation is not implemented in the skeleton",
+          message: "order reservation is not implemented yet",
         },
       };
     }
@@ -108,7 +124,7 @@ function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): Ro
       userId: auth,
       body: {
         error: "not_implemented",
-        message: "order payment is not implemented in the skeleton",
+        message: "order payment is not implemented yet",
       },
     };
   }
@@ -119,14 +135,37 @@ function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): Ro
     if (typeof auth !== "string") {
       return auth;
     }
+    const orderId = decodeURIComponent(orderMatch[1]);
+    const order = deps.orderRepository ? await deps.orderRepository.findById(orderId) : null;
+    if (!order) {
+      return {
+        status: 404,
+        route: "/api/orders/{id}",
+        userId: auth,
+        body: {
+          error: "order_not_found",
+          message: `order ${orderId} not found`,
+        },
+      };
+    }
+
+    if (!evaluationMode && order.userId !== auth) {
+      return {
+        status: 403,
+        route: "/api/orders/{id}",
+        userId: auth,
+        body: {
+          error: "forbidden",
+          message: "order belongs to another buyer",
+        },
+      };
+    }
+
     return {
-      status: 404,
+      status: 200,
       route: "/api/orders/{id}",
       userId: auth,
-      body: {
-        error: "order_not_found",
-        message: `order ${orderMatch[1]} not found`,
-      },
+      body: toPublicOrderDto(order) as unknown as Record<string, unknown>,
     };
   }
 
@@ -142,15 +181,21 @@ function handle(request: IncomingMessage, url: URL, evaluationMode: boolean): Ro
         },
       };
     }
+    const orders = deps.orderRepository
+      ? await deps.orderRepository.listByEventForEvaluation(eventId)
+      : [];
     return {
       status: 200,
       route: "/internal/evaluation/orders",
-      body: { orders: [] },
+      body: { orders: orders.map((order) => toEvaluationOrderDto(order)) },
     };
   }
 
   if (evaluationMode && request.method === "POST" && pathname === "/internal/evaluation/reset") {
     request.resume();
+    if (deps.orderRepository) {
+      await deps.orderRepository.resetAll();
+    }
     return {
       status: 204,
       route: "/internal/evaluation/reset",
@@ -170,18 +215,33 @@ export function createAppServer(deps: AppDependencies): Server {
 
   return createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
-    const result = handle(request, url, evaluationMode);
-
-    const logFields: Record<string, unknown> = {
-      method: request.method ?? "UNKNOWN",
-      route: result.route,
-      status: result.status,
-    };
-    if (result.userId) {
-      logFields.user_id = result.userId;
-    }
-
-    deps.logger.info("http request handled", logFields);
-    respond(response, result);
+    void handle(request, url, deps, evaluationMode)
+      .then((result) => {
+        const logFields: Record<string, unknown> = {
+          method: request.method ?? "UNKNOWN",
+          route: result.route,
+          status: result.status,
+        };
+        if (result.userId) {
+          logFields.user_id = result.userId;
+        }
+        deps.logger.info("http request handled", logFields);
+        respond(response, result);
+      })
+      .catch((error: unknown) => {
+        deps.logger.error("http request failed", {
+          method: request.method ?? "UNKNOWN",
+          path: url.pathname,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        respond(response, {
+          status: 500,
+          route: "error",
+          body: {
+            error: "internal_error",
+            message: "unexpected internal error",
+          },
+        });
+      });
   });
 }
