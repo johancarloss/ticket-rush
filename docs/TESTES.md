@@ -96,6 +96,20 @@ O script obtém tokens reais do Keycloak e cria um evento novo pelo Traefik. Con
 
 ## Resiliência
 
+### R1 automatizado (#55)
+
+Em um Compose local descartável, inicie os mesmos serviços da compra ponta a ponta com `EVALUATION_MODE=true` e `GUARD_RATE_LIMIT_PER_SECOND=10000`. Esse limite permite dirigir a carga de teste pelo Traefik com um token de laboratório. O Checkout recebe uma identidade de avaliação por comprador, independentemente do token compartilhado.
+
+```bash
+EVALUATION_MODE=true CHECKOUT_CRASH_CONFIRM=local node --env-file=.env scripts/checkout/crash-under-load.mjs
+```
+
+Por padrão, 2.000 compradores de avaliação disputam os 500 assentos de um evento novo com 32 workers. Para uma rodada menor, ajuste `CHECKOUT_CRASH_BUYERS` e `CHECKOUT_CRASH_PARALLELISM`. A automação de R1 força uma cobrança aprovada cujo resultado chega como erro ao Checkout e verifica no banco que o pedido permanece em `PAYING`. Com a carga ativa, derruba um contêiner do Checkout com `docker kill` e reinicia o mesmo contêiner. As tentativas de compra reutilizam suas chaves de idempotência durante a interrupção.
+
+A [consulta de invariantes](../scripts/checkout/crash-invariants.sql) restringe a leitura ao evento do teste. Ela usa o estado efetivo para reservas expiradas, conforme a API, e verifica estados finais, cobranças duplicadas e correspondência entre pedidos confirmados e vendas no Inventário. A saída JSON mede o tempo do kill à confirmação do pedido já cobrado e o tempo até todos os pedidos chegarem a um estado final. O workflow **Checkout integration** guarda esse resultado no resumo da execução.
+
+Essa rodada de R1 mede recuperação sob carga em ambiente isolado. C2 (#54) mede o pico com contas reais de carga e coleta latência e vazão do sistema.
+
 | # | Falha injetada | Como | Resultado esperado | Métrica | Origem | Responsável | Issue |
 |---|---|---|---|---|---|---|---|
 | R1 | Checkout cai no meio da carga | `docker kill` numa réplica e subir de novo | Todo pedido termina CONFIRMED ou CANCELLED; nenhuma cobrança dupla no Pagamento | Pedidos por estado depois do job de recuperação; cobranças por pedido | ADR-001 | Bruno | #55 |
