@@ -1,0 +1,900 @@
+openapi: 3.1.0
+info:
+  title: Ticket Rush - Checkout
+  version: 1.0.0
+  description: |
+    Orquestrador da compra de ingressos via SAGA híbrida (ADR-001) e dono dos pedidos e do limite de
+    4 assentos por comprador por evento (ADR-002). Coordena as chamadas síncronas ao Inventário
+    (`http://inventory:8080`) e ao Pagamento (`http://payment:8080`) e publica `TicketIssued` no Redis
+    Streams via Transactional Outbox (`EVENTOS.md`).
+
+    **Entrada e autenticação.** Todas as rotas públicas em `/api/orders*` passam pelo middleware
+    `buyer-auth@file` do Traefik (`purchase-admission` → `strip-identity` → `guard-auth`). O Guard valida o
+    JWT do Keycloak, aplica o rate limit por conta e injeta `X-User-Id` e `X-User-Roles`. Sem réplica saudável
+    do Guard, o Traefik responde `503` (fail-closed, ADR-012). As rotas em `/internal/` e `/health` não têm
+    labels no Traefik e só são alcançáveis pela rede interna do Compose (teste S7 em `docs/TESTES.md`); as
+    rotas em `/internal/evaluation/` só existem quando `EVALUATION_MODE=true` (fora dele respondem `404`).
+
+    **Perfil de teste (`EVALUATION_MODE=true`, ADR-011).** Para compatibilidade com o kit de avaliação da
+    disciplina (`kit-avaliacao/grupo_09.json`), quando `EVALUATION_MODE=true`:
+    - `POST /api/orders` aceita `user_id` opcional no corpo para substituir o `X-User-Id` da conta de serviço
+      `evaluation-kit` (fora do perfil, `user_id` é ignorado e vale sempre o `X-User-Id` do Guard);
+    - `POST /api/orders/{id}/pay` aceita `simulation` (`aprovar`, `recusar`, `atrasar`), repassado ao
+      Pagamento como `approve`, `decline` ou `delay` (fora do perfil, `simulation` é ignorado);
+    - `GET /api/orders/{id}` e `POST /api/orders/{id}/pay` permitem operar pedidos criados na rodada do kit
+      mesmo que o `order.user_id` tenha vindo do corpo e o token seja o da conta de serviço `evaluation-kit`
+      (fora do perfil, apenas o dono cujo `X-User-Id` bate com `order.user_id` acessa ou paga o pedido,
+      recebendo `403` caso contrário).
+
+    **Idempotência (ADR-001 e ADR-011).**
+    - `POST /api/orders` exige `Idempotency-Key`, única por comprador (`user_id`, `idempotency_key`), gravada
+      antes de chamar o Inventário: pedido novo responde `201`; repetição com a mesma chave e o mesmo corpo
+      (inclusive em paralelo) devolve o mesmo pedido com `200` e `Idempotent-Replayed: true` (ou a mesma
+      recusa `409`/`422` se a reserva não chegou a segurar assentos); mesma chave com outro corpo responde
+      `409` (`idempotency_key_reused`).
+    - `POST /api/orders/{id}/pay` exige `Idempotency-Key`: a primeira chamada faz a transição condicional
+      `RESERVED → PAYING`, renova o hold no Inventário e cobra no Pagamento com chave derivada do pedido
+      (`charge-<order_id>`). Responde `200` quando confirmado ou `402` quando recusado (já com os assentos
+      liberados). Uma cópia que chega enquanto o pedido está em `PAYING` (ou quando o pagamento ficou com
+      desfecho pendente para o job de recuperação) responde `202`, e o cliente consulta `GET /api/orders/{id}`
+      até o estado final. Uma cópia com a mesma chave após o desfecho devolve o mesmo resultado (`200` ou
+      `402`) com `Idempotent-Replayed: true`, sem segunda cobrança.
+
+    **Expiração sem timer (ADR-004).** Um pedido em `RESERVED` cujo `expires_at` já passou conta imediatamente
+    como `CANCELLED` (`cancel_reason: expired`) nas leituras e na contagem do limite de 4 assentos, sem
+    depender de job para liberar a vaga.
+
+    Valores em centavos (inteiro), datas em ISO 8601 (UTC), campos em `snake_case`, como em `EVENTOS.md`.
+servers:
+  - url: http://localhost:8180
+    description: Traefik no Compose (rotas públicas /api/orders*)
+  - url: http://checkout:8080
+    description: Rede interna do Compose (/health e /internal/evaluation/*)
+security:
+  - keycloak: []
+tags:
+  - name: Pedidos
+    description: Criação, consulta e pagamento de pedidos pelo comprador autenticado.
+  - name: Avaliação
+    description: Rotas internas exclusivas do perfil de teste (`EVALUATION_MODE=true`), chamadas por `services/evaluation`.
+  - name: Operação
+    description: Healthcheck interno usado pelo Docker, fora do Traefik.
+
+paths:
+  /api/orders:
+    post:
+      tags: [Pedidos]
+      operationId: createOrder
+      summary: Reservar assentos e criar um pedido
+      description: |
+        Primeiro passo da SAGA (ADR-001). Confere o limite acumulado de 4 assentos ativos ou confirmados do
+        comprador no evento (ADR-002), grava a intenção com (`user_id`, `idempotency_key`) e solicita o hold
+        atômico ("tudo ou nada") ao Inventário (`POST /internal/holds`). Se todos os assentos forem segurados,
+        o pedido fica em `RESERVED` até `expires_at`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/UserIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+            examples:
+              production:
+                summary: Compra padrão (comprador vem do X-User-Id)
+                value:
+                  event_id: E1
+                  seat_ids:
+                    - ARENA-A-01-001
+                    - ARENA-A-01-002
+              evaluation:
+                summary: Perfil de teste (EVALUATION_MODE=true)
+                value:
+                  event_id: E1
+                  user_id: U000123
+                  seat_ids:
+                    - ARENA-A-01-001
+      responses:
+        '201':
+          description: Pedido novo criado com os assentos segurados em `RESERVED`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                order_id: '7'
+                event_id: E1
+                user_id: '42'
+                status: RESERVED
+                cancel_reason: null
+                seat_ids:
+                  - ARENA-A-01-001
+                  - ARENA-A-01-002
+                total_cents: 90000
+                currency: BRL
+                expires_at: '2026-12-02T15:05:00Z'
+                created_at: '2026-12-02T15:00:00Z'
+                updated_at: '2026-12-02T15:00:00Z'
+        '200':
+          description: |
+            Repetição idempotente: a mesma `Idempotency-Key` do mesmo comprador já criou este pedido, que é
+            devolvido no estado atual sem reservar de novo.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                order_id: '7'
+                event_id: E1
+                user_id: '42'
+                status: RESERVED
+                cancel_reason: null
+                seat_ids:
+                  - ARENA-A-01-001
+                  - ARENA-A-01-002
+                total_cents: 90000
+                currency: BRL
+                expires_at: '2026-12-02T15:05:00Z'
+                created_at: '2026-12-02T15:00:00Z'
+                updated_at: '2026-12-02T15:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Evento ou assento inexistente no Inventário (`event_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: event_not_found
+                message: event E999 not found
+        '409':
+          description: |
+            Um ou mais assentos estão indisponíveis — nenhum assento do pedido foi segurado (`seat_unavailable`)
+            — ou a `Idempotency-Key` já foi usada pelo mesmo comprador com outro corpo (`idempotency_key_reused`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                seatUnavailable:
+                  summary: Assento indisponível (reserva tudo ou nada)
+                  value:
+                    error: seat_unavailable
+                    message: one or more requested seats are not available
+                    seat_ids:
+                      - ARENA-A-01-001
+                keyReused:
+                  summary: Chave de idempotência reutilizada com corpo diferente
+                  value:
+                    error: idempotency_key_reused
+                    message: Idempotency-Key was already used with a different request body
+        '422':
+          description: |
+            O pedido ultrapassa o limite de 4 assentos ativos ou confirmados para este comprador no mesmo
+            evento (`seat_limit`, ADR-002 e ADR-011).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: seat_limit
+                message: buyer cannot hold or buy more than 4 seats for event E1
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags: [Pedidos]
+      operationId: listOrders
+      summary: Listar os pedidos do comprador autenticado
+      description: |
+        Lista os pedidos pertencentes ao comprador identificado em `X-User-Id`, do mais recente para o mais
+        antigo. Pedidos em `RESERVED` com `expires_at` vencido aparecem como `CANCELLED`
+        (`cancel_reason: expired`).
+      parameters:
+        - $ref: '#/components/parameters/UserIdHeader'
+        - name: event_id
+          in: query
+          required: false
+          description: Filtra os pedidos do comprador por ID do evento.
+          schema:
+            type: string
+            minLength: 1
+          example: E1
+      responses:
+        '200':
+          description: Lista de pedidos do comprador.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderList'
+              example:
+                orders:
+                  - order_id: '7'
+                    event_id: E1
+                    user_id: '42'
+                    status: CONFIRMED
+                    cancel_reason: null
+                    seat_ids:
+                      - ARENA-A-01-001
+                    total_cents: 45000
+                    currency: BRL
+                    expires_at: '2026-12-02T15:05:00Z'
+                    created_at: '2026-12-02T15:00:00Z'
+                    updated_at: '2026-12-02T15:00:04Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/orders/{id}:
+    get:
+      tags: [Pedidos]
+      operationId: getOrder
+      summary: Consultar um pedido pelo ID
+      description: |
+        Retorna o estado atual de um pedido. Usada pelo comprador e pelo kit de avaliação após receber `202`
+        no pagamento (ADR-011). Um pedido `RESERVED` com `expires_at` no passado é devolvido como `CANCELLED`
+        (`cancel_reason: expired`). Fora do `EVALUATION_MODE`, consultar pedido de outro comprador responde
+        `403`.
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/UserIdHeader'
+      responses:
+        '200':
+          description: Dados e estado atual do pedido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                order_id: '7'
+                event_id: E1
+                user_id: '42'
+                status: CONFIRMED
+                cancel_reason: null
+                seat_ids:
+                  - ARENA-A-01-001
+                total_cents: 45000
+                currency: BRL
+                expires_at: '2026-12-02T15:05:00Z'
+                created_at: '2026-12-02T15:00:00Z'
+                updated_at: '2026-12-02T15:00:04Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrder'
+        '404':
+          $ref: '#/components/responses/OrderNotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/orders/{id}/pay:
+    post:
+      tags: [Pedidos]
+      operationId: payOrder
+      summary: Pagar um pedido reservado
+      description: |
+        Segundo passo da SAGA (ADR-001). Passa o pedido de `RESERVED` para `PAYING` por `UPDATE` condicional,
+        renova o hold no Inventário (`POST /internal/holds/renew`) e cobra no Pagamento (`POST /charges`) com
+        chave de idempotência derivada do pedido:
+        - **Aprovado:** vende os assentos (`POST /internal/holds/sell`), grava `CONFIRMED` e o evento
+          `TicketIssued` na `outbox` na mesma transação, e responde `200`.
+        - **Recusado:** libera os assentos (`POST /internal/holds/release`), grava `CANCELLED`
+          (`cancel_reason: payment_declined`) e responde `402`.
+        - **Cobrou, mas a venda no Inventário falhou:** grava `AWAITING_REFUND` para o job de recuperação
+          estornar e cancelar.
+        - **Chamada repetida em andamento ou circuito aberto/timeout no Pagamento:** o pedido permanece em
+          `PAYING` (nunca se cancela sem saber se cobrou) e a rota responde `202`; o cliente acompanha por
+          `GET /api/orders/{id}` enquanto a primeira chamada ou o job de recuperação conclui.
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/UserIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayOrderRequest'
+            examples:
+              standard:
+                summary: Pagamento padrão
+                value:
+                  method: pix
+              evaluation:
+                summary: Pagamento com simulação do kit (EVALUATION_MODE=true)
+                value:
+                  method: pix
+                  simulation: aprovar
+      responses:
+        '200':
+          description: Pagamento aprovado e assentos vendidos (`CONFIRMED`), ou replay idempotente desse resultado.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                order_id: '7'
+                event_id: E1
+                user_id: '42'
+                status: CONFIRMED
+                cancel_reason: null
+                seat_ids:
+                  - ARENA-A-01-001
+                total_cents: 45000
+                currency: BRL
+                expires_at: '2026-12-02T15:05:00Z'
+                created_at: '2026-12-02T15:00:00Z'
+                updated_at: '2026-12-02T15:00:04Z'
+        '202':
+          description: |
+            Pagamento ainda em processamento (`PAYING` ou `AWAITING_REFUND`). Devolvido quando uma chamada
+            repetida chega antes do término da primeira ou quando uma falha/abertura de circuito deixa a
+            conclusão para o job de recuperação. Consultar `GET /api/orders/{id}` até o estado final.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                order_id: '7'
+                event_id: E1
+                user_id: '42'
+                status: PAYING
+                cancel_reason: null
+                seat_ids:
+                  - ARENA-A-01-001
+                total_cents: 45000
+                currency: BRL
+                expires_at: '2026-12-02T15:05:10Z'
+                created_at: '2026-12-02T15:00:00Z'
+                updated_at: '2026-12-02T15:00:10Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: |
+            Pagamento recusado pelo provedor (`payment_declined`). Os assentos já foram liberados no
+            Inventário (compensação da SAGA) e o pedido está em `CANCELLED` (`cancel_reason: payment_declined`).
+            Numa repetição com a mesma `Idempotency-Key`, devolve este mesmo `402` com
+            `Idempotent-Replayed: true`.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: payment_declined
+                message: payment was declined and held seats were released
+        '403':
+          $ref: '#/components/responses/ForbiddenOrder'
+        '404':
+          $ref: '#/components/responses/OrderNotFound'
+        '409':
+          description: |
+            O pedido não pode ser pago: o hold expirou (`order_expired`), o pedido já foi cancelado
+            (`order_cancelled`), já foi pago com outra chave (`order_already_paid`) ou a `Idempotency-Key`
+            foi reutilizada de forma incompatível (`idempotency_key_reused`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                expired:
+                  summary: Pedido expirado antes do pagamento
+                  value:
+                    error: order_expired
+                    message: order 7 reservation has expired
+                cancelled:
+                  summary: Pedido já cancelado
+                  value:
+                    error: order_cancelled
+                    message: order 7 is cancelled and cannot be paid
+                alreadyPaid:
+                  summary: Pedido já confirmado com outra chave
+                  value:
+                    error: order_already_paid
+                    message: order 7 is already confirmed
+                keyReused:
+                  summary: Chave de idempotência reutilizada com outro corpo ou pedido
+                  value:
+                    error: idempotency_key_reused
+                    message: Idempotency-Key was already used with different parameters
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /internal/evaluation/orders:
+    get:
+      tags: [Avaliação]
+      operationId: listEvaluationOrders
+      summary: Listar todos os pedidos de um evento no perfil de teste
+      description: |
+        Rota interna chamada por `services/evaluation` para montar `GET /api/_teste/vendas`
+        (`docs/contracts/EVALUATION.md`). Só existe quando `EVALUATION_MODE=true`; fora desse modo responde
+        `404`.
+      security: []
+      servers:
+        - url: http://checkout:8080
+      parameters:
+        - name: event_id
+          in: query
+          required: true
+          description: ID do evento cujos pedidos serão listados.
+          schema:
+            type: string
+            minLength: 1
+          example: E1
+      responses:
+        '200':
+          description: Todos os pedidos do evento, em qualquer estado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationOrderList'
+              example:
+                orders:
+                  - order_id: '7'
+                    user_id: U000123
+                    status: CONFIRMED
+                    cancel_reason: null
+                    seat_ids:
+                      - ARENA-A-01-001
+                    total_cents: 45000
+                    idempotency_key: I0001-r
+                    expires_at: '2026-12-02T15:00:20Z'
+                    held: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/EvaluationDisabled'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /internal/evaluation/reset:
+    post:
+      tags: [Avaliação]
+      operationId: resetEvaluationCheckout
+      summary: Apagar todos os pedidos, outbox e chaves de idempotência no perfil de teste
+      description: |
+        Rota interna chamada por `services/evaluation` em `POST /api/_teste/reset`
+        (`docs/contracts/EVALUATION.md`). Só existe quando `EVALUATION_MODE=true`; fora desse modo responde
+        `404`.
+      security: []
+      servers:
+        - url: http://checkout:8080
+      responses:
+        '204':
+          description: Pedidos, assentos de pedidos, outbox e chaves de idempotência removidos.
+        '404':
+          $ref: '#/components/responses/EvaluationDisabled'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health:
+    get:
+      tags: [Operação]
+      operationId: health
+      summary: Healthcheck do Docker (rede interna)
+      description: Healthcheck interno do container; não é exposto pelo Traefik.
+      security: []
+      servers:
+        - url: http://checkout:8080
+      responses:
+        '200':
+          description: Serviço disponível.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                status: ok
+        '503':
+          description: Serviço iniciando ou encerrando (`SIGTERM`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: service_unavailable
+                message: checkout is shutting down
+
+components:
+  securitySchemes:
+    keycloak:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token emitido pelo realm `ticket-rush`; validado pelo Guard no middleware `buyer-auth@file`.
+
+  parameters:
+    OrderId:
+      name: id
+      in: path
+      required: true
+      description: ID do pedido no Checkout.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+      example: '7'
+
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Chave de idempotência escolhida pelo cliente para tornar repetições seguras (ADR-011). Sem ela, a
+        resposta é `400` com `error: missing_idempotency_key`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      example: I0001-r
+
+    UserIdHeader:
+      name: X-User-Id
+      in: header
+      required: false
+      description: |
+        ID do comprador injetado pelo Guard após validar o token JWT. Qualquer valor enviado diretamente pelo
+        cliente externo é removido pelo middleware `strip-identity` do Traefik (ADR-002).
+      schema:
+        type: string
+        minLength: 1
+      example: '42'
+
+  headers:
+    IdempotentReplayed:
+      description: '`true` quando a resposta veio de uma operação já processada anteriormente com a mesma `Idempotency-Key`.'
+      schema:
+        type: string
+        enum: ['true']
+
+  responses:
+    BadRequest:
+      description: |
+        Requisição inválida: cabeçalho `Idempotency-Key` ausente (`missing_idempotency_key`) ou corpo JSON
+        malformado / campos inválidos (`invalid_request`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missingKey:
+              value:
+                error: missing_idempotency_key
+                message: Idempotency-Key header is required
+            invalidBody:
+              value:
+                error: invalid_request
+                message: event_id and at least one seat_id are required
+
+    Unauthorized:
+      description: |
+        Token ausente ou inválido (respondido pelo Guard no `buyer-auth@file`), ou requisição que chegou ao
+        serviço sem `X-User-Id` (`unauthenticated`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unauthenticated
+            message: missing authenticated user identity
+
+    ForbiddenOrder:
+      description: O pedido pertence a outro comprador (`forbidden`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: forbidden
+            message: order belongs to another buyer
+
+    OrderNotFound:
+      description: Nenhum pedido encontrado com o ID informado (`order_not_found`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: order_not_found
+            message: order 7 not found
+
+    EvaluationDisabled:
+      description: Rota inexistente fora do perfil de teste (`EVALUATION_MODE` diferente de `true`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: not_found
+            message: route not found
+
+    TooManyRequests:
+      description: |
+        Limite de requisições por conta excedido no Guard (`Retry-After: 1`) ou controle global de admissão
+        das rotas de compra no Traefik (`purchase-admission`).
+
+    ServiceUnavailable:
+      description: |
+        Guard sem réplicas saudáveis no Traefik (fail-closed, ADR-012) ou dependência síncrona indisponível /
+        Circuit Breaker aberto na criação do pedido (`service_unavailable`, ADR-008).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: service_unavailable
+            message: upstream inventory service is temporarily unavailable
+
+    InternalError:
+      description: Erro interno inesperado no Checkout (`internal_error`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal_error
+            message: unexpected internal error
+
+  schemas:
+    CreateOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [event_id, seat_ids]
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+          description: ID do evento no Inventário.
+        seat_ids:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+          description: |
+            Lista de assentos distintos desejados no evento. Qualquer pedido que faça o comprador ultrapassar
+            4 assentos ativos ou confirmados no mesmo evento (numa única chamada ou somado a pedidos
+            anteriores) é recusado com `422` (`seat_limit`).
+        user_id:
+          type: string
+          minLength: 1
+          description: |
+            Usado exclusivamente quando `EVALUATION_MODE=true` para identificar cada comprador da massa do kit
+            de avaliação (ADR-011). Fora do perfil de teste, este campo é ignorado e vale `X-User-Id`.
+
+    PayOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [method]
+      properties:
+        method:
+          type: string
+          enum: [pix, card]
+          description: Meio de pagamento simulado (`pix` é enviado pelo kit de avaliação; `card` pelos fluxos de cartão).
+        simulation:
+          type: string
+          enum: [aprovar, recusar, atrasar]
+          description: |
+            Comportamento solicitado pelo kit de avaliação quando `EVALUATION_MODE=true` (ADR-011):
+            `aprovar` → `approve`, `recusar` → `decline`, `atrasar` → `delay` no serviço de Pagamento.
+            Fora do perfil de teste, este campo é ignorado.
+
+    OrderStatus:
+      type: string
+      enum:
+        - RESERVED
+        - PAYING
+        - CONFIRMED
+        - CANCELLED
+        - AWAITING_REFUND
+      description: |
+        Estados da SAGA do pedido (ADR-001):
+        - `RESERVED`: assentos segurados aguardando pagamento até `expires_at`;
+        - `PAYING`: cobrança em andamento;
+        - `CONFIRMED`: pagamento aprovado e assentos vendidos;
+        - `CANCELLED`: encerrado sem venda (motivo em `cancel_reason`);
+        - `AWAITING_REFUND`: cobrança aprovada, mas venda no Inventário falhou; aguardando estorno pelo job.
+
+    CancelReason:
+      type: string
+      enum:
+        - payment_declined
+        - expired
+        - seat_unavailable
+        - seat_limit
+        - sale_failed
+      description: |
+        Motivo do cancelamento quando `status` é `CANCELLED` (`docs/contracts/EVALUATION.md`):
+        - `payment_declined`: cobrança recusada pelo Pagamento (assentos liberados);
+        - `expired`: tempo de reserva (`expires_at`) esgotado sem pagamento;
+        - `seat_unavailable`: Inventário recusou o hold por assento indisponível;
+        - `seat_limit`: pedido recusado pelo limite de 4 assentos por comprador no evento;
+        - `sale_failed`: venda falhou após cobrança e o estorno já foi concluído (`AWAITING_REFUND → CANCELLED`).
+
+    Order:
+      type: object
+      required:
+        - order_id
+        - event_id
+        - user_id
+        - status
+        - cancel_reason
+        - seat_ids
+        - total_cents
+        - currency
+        - expires_at
+        - created_at
+        - updated_at
+      properties:
+        order_id:
+          type: string
+          description: Identificador único do pedido no Checkout.
+        event_id:
+          type: string
+          description: ID do evento no Inventário.
+        user_id:
+          type: string
+          description: ID do comprador dono do pedido.
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        cancel_reason:
+          description: Preenchido apenas quando `status` é `CANCELLED`.
+          oneOf:
+            - $ref: '#/components/schemas/CancelReason'
+            - type: 'null'
+        seat_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Assentos incluídos no pedido.
+        total_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Soma dos preços dos assentos devolvidos pelo Inventário no hold, em centavos.
+        currency:
+          type: string
+          const: BRL
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          description: Fim da janela de reserva (`hold_until`); `null` apenas para pedidos recusados antes do hold.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    OrderList:
+      type: object
+      required: [orders]
+      properties:
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+
+    EvaluationOrder:
+      type: object
+      required:
+        - order_id
+        - user_id
+        - status
+        - cancel_reason
+        - seat_ids
+        - total_cents
+        - idempotency_key
+        - expires_at
+        - held
+      properties:
+        order_id:
+          type: string
+        user_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        cancel_reason:
+          oneOf:
+            - $ref: '#/components/schemas/CancelReason'
+            - type: 'null'
+        seat_ids:
+          type: array
+          items:
+            type: string
+        total_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        idempotency_key:
+          type: string
+          description: Chave `Idempotency-Key` usada na criação do pedido (`POST /api/orders`).
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        held:
+          type: boolean
+          description: '`true` se o Inventário chegou a segurar os assentos; `false` se foi recusado antes disso.'
+
+    EvaluationOrderList:
+      type: object
+      required: [orders]
+      properties:
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvaluationOrder'
+
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: Código estável do erro para tratamento pelo cliente.
+          enum:
+            - invalid_request
+            - missing_idempotency_key
+            - unauthenticated
+            - forbidden
+            - event_not_found
+            - order_not_found
+            - not_found
+            - seat_unavailable
+            - seat_limit
+            - payment_declined
+            - order_expired
+            - order_cancelled
+            - order_already_paid
+            - idempotency_key_reused
+            - service_unavailable
+            - internal_error
+        message:
+          type: string
+          description: Mensagem legível para diagnóstico em logs.
+        seat_ids:
+          type: array
+          items:
+            type: string
+          description: Assentos que causaram o conflito, quando aplicável (`seat_unavailable`).
