@@ -127,6 +127,8 @@ Além das métricas padrão do Node.js e do processo (`nodejs_*`, `process_*`), 
 | `inventory_http_request_duration_seconds` | Histogram | `route`, `method`, `status` | Duração das requisições HTTP, com os mesmos rótulos |
 | `inventory_seat_map_cache_total` | Counter | `result` | Leituras do mapa por resultado do cache (`hit`, `miss` ou `error`). As três séries começam em zero |
 | `inventory_holds_total` | Counter | `result` | Assentos que se tentou segurar, por resultado (`won` ou `unavailable`). As duas séries começam em zero |
+| `inventory_db_pool_acquire_seconds` | Histogram | | Quanto cada consulta esperou por uma conexão livre do pool do Postgres |
+| `inventory_db_pool_waiting`, `inventory_db_pool_connections`, `inventory_db_pool_idle` | Gauge | | Pedidos esperando conexão agora, conexões abertas e conexões paradas |
 
 O rótulo `route` vem do padrão que o roteador devolve em `handle()`, então uma rota nova já entra nas métricas com o nome certo. A própria rota `/metrics` não é contada.
 

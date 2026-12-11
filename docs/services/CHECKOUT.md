@@ -116,8 +116,12 @@ O Prometheus coleta `GET /metrics` na porta interna do Checkout, incluindo o slo
 | `checkout_saga_step_duration_seconds` | Duração de reserva, renovação, cobrança, venda, liberação, consulta de cobrança, estorno e confirmação, por etapa e resultado |
 | `checkout_orders{status="AWAITING_REFUND"}` | Pedidos aguardando estorno. A métrica também inclui os demais estados persistidos |
 | `checkout_oldest_awaiting_refund_age_seconds` | Idade do pedido mais antigo aguardando estorno, ou zero com a fila vazia |
+| `checkout_db_pool_acquire_seconds` | Quanto cada consulta esperou por uma conexão livre do pool do Postgres, antes de começar a rodar |
+| `checkout_db_pool_waiting`, `checkout_db_pool_connections`, `checkout_db_pool_idle` | Pedidos esperando conexão agora, conexões abertas e conexões paradas (o pool abre no máximo 10) |
 
 Os indicadores de pedidos leem o mesmo banco em todas as réplicas. Use `max by (status) (checkout_orders)` para ver as contagens por estado e `max(checkout_oldest_awaiting_refund_age_seconds) > 600` para detectar espera superior a 10 minutos.
+
+As métricas do pool separam a fila do trabalho: quando a latência sobe e `checkout_db_pool_acquire_seconds` sobe junto, o tempo está indo em esperar uma das 10 conexões, não no banco. Numa rajada de 600 leituras numa réplica, a média foi 370 ms por pedido, 342 ms deles esperando conexão, com até 66 pedidos na fila (#142).
 
 O SDK OpenTelemetry é carregado antes do servidor. Ele continua o trace recebido pelo Checkout, propaga o contexto às chamadas de saída via `fetch` e grava o contexto da confirmação no `TicketIssued`. A recuperação inicia um trace por tentativa de pedido. `/health` e `/metrics` ficam fora do tracing. Sem `OTEL_EXPORTER_OTLP_ENDPOINT`, a exportação fica desligada.
 
