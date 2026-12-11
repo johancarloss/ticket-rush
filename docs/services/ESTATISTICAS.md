@@ -128,7 +128,7 @@ set -a; . ./.env; set +a
 docker compose up -d postgres
 docker run --rm --network ticket-rush_data -v "$PWD/services/stats:/src" -w /src \
   -e STATS_TEST_DATABASE_URL="postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush" \
-  golang:1.27.4-alpine go test -v -run 'Repeated|Concurrent|Different|ReportedAsMissing' ./...
+  golang:1.27.5-alpine go test -v -run 'Repeated|Concurrent|Different|ReportedAsMissing' ./...
 ```
 
 Cada teste usa IDs próprios, então pode rodar num banco que já tem dados.
