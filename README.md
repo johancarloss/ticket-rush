@@ -12,7 +12,7 @@ A proposta enviada no Projeto 01 está em [`docs/PROPOSTA.md`](docs/PROPOSTA.md)
 |---|---|---|
 | Projeto 01: definição do grupo e tema | 09/10/2026 | Proposta enviada |
 | Projeto 02: documentação inicial (C4, ADRs, stack, setup) | 06/11/2026 | Documentação e infraestrutura prontas (v0.3.0); esqueleto dos serviços em andamento |
-| Projeto 03: documentação final, código e testes | 11/12/2026 | Entrada, Inventário, Pagamento, Notificação, Estatísticas, observabilidade, deploy e CI prontos e testados; Checkout (orquestração da compra) não entregue ([evolução](docs/architecture/EVOLUCAO.md#v05-serviços-de-domínio-e-entrega-do-projeto-03-10122026)) |
+| Projeto 03: documentação final, código e testes | 11/12/2026 | Entrada, Inventário, Pagamento, Notificação, Estatísticas, observabilidade, deploy e CI prontos e testados; Checkout (orquestração da compra) não entregue ([evolução](docs/architecture/EVOLUCAO.md#v05-serviços-de-domínio-e-entrega-do-projeto-03-10122026)). Depois do prazo, em 11/12, o Checkout foi concluído em `develop` e a rodada final do kit passou nos seis cenários sem violação ([resultado](docs/TESTES.md#rodada-final-11122026)) |
 
 ## Equipe
 

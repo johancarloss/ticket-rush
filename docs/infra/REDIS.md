@@ -7,7 +7,7 @@ Um Redis 7.4 (`redis:7.4.12-alpine`) com três papéis: cache do mapa de assento
 | Papel | Quem usa | Chaves | Se o Redis cair |
 |---|---|---|---|
 | Cache do mapa de assentos | Inventário | `inventory:seatmap:<evento>` com validade de cerca de 2 s | O mapa passa a ser lido do Postgres, mais lento |
-| Contadores de requisições por conta | Guard | `guard:rate:<conta>:<segundo>` com validade curta | O Guard bloqueia as compras (fail-closed) |
+| Contadores de requisições por conta | Guard | `guard:rate:<conta>:<segundo>` com validade curta | O Guard deixa as compras passarem com o token conferido, sem o limite por conta (fail-open); o limite de 4 assentos por comprador continua no Checkout ([GUARD.md](GUARD.md#se-o-redis-cair-deixa-passar-fail-open)) |
 | Eventos | Checkout publica; Notificação e Estatísticas consomem | Stream `tickets.issued` e DLQ `tickets.issued.dead` | Os eventos esperam na tabela `outbox` do Checkout e saem quando ele voltar |
 
 Os nomes de chave do cache e do Guard são a convenção proposta; cada responsável confirma ao implementar. O formato das mensagens do stream está em [EVENTOS.md](../contracts/EVENTOS.md).
