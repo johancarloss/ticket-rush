@@ -1,6 +1,6 @@
 # PostgreSQL
 
-Uma instância de PostgreSQL 17 guarda os dados de todos os serviços e do Keycloak, com isolamento por schema e por usuário. A decisão e os trade-offs estão no [ADR-005](../adr/0005-SCHEMA-POR-SERVICO.md).
+Uma instância de PostgreSQL 17 (`postgres:17.12-alpine`) guarda os dados de todos os serviços e do Keycloak, com isolamento por schema e por usuário. A decisão e os trade-offs estão no [ADR-005](../adr/0005-SCHEMA-POR-SERVICO.md).
 
 ## Organização
 
@@ -9,6 +9,7 @@ instância postgres
 ├── database ticketrush
 │   ├── schema inventory      ← dono: inventory_svc
 │   ├── schema checkout       ← dono: checkout_svc
+│   ├── schema payment        ← dono: payment_svc
 │   ├── schema notification   ← dono: notification_svc
 │   ├── schema stats          ← dono: stats_svc
 │   └── schema public         ← ninguém cria nada aqui
@@ -19,6 +20,7 @@ instância postgres
 |---|---|---|
 | `inventory_svc` | Criar e usar tabelas no schema `inventory` | Ler ou criar nos outros schemas e no `public`; conectar no database `keycloak` |
 | `checkout_svc` | Idem, no schema `checkout` | Idem |
+| `payment_svc` | Idem, no schema `payment` | Idem |
 | `notification_svc` | Idem, no schema `notification` | Idem |
 | `stats_svc` | Idem, no schema `stats` | Idem |
 | `keycloak_svc` | Tudo no database `keycloak` | Conectar no database `ticketrush` |
@@ -30,7 +32,7 @@ Cada usuário tem o `search_path` apontando para o próprio schema, então o ser
 O script [`infra/postgres/init.sh`](../../infra/postgres/init.sh) roda na primeira subida do container, quando o volume `postgres-data` ainda está vazio. Ele:
 
 1. tira do `PUBLIC` (todos os usuários) a permissão no schema `public` e a de conectar no database `ticketrush`;
-2. cria os quatro usuários de serviço com as senhas do `.env`;
+2. cria os cinco usuários de serviço com as senhas do `.env`;
 3. cria um schema para cada um, já com o usuário como dono;
 4. dá a cada um a permissão de conectar no `ticketrush` e ajusta o `search_path`;
 5. cria o usuário e o database do Keycloak.

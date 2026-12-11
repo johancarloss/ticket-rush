@@ -55,3 +55,67 @@ O que foi verificado na prática, e não só no papel:
 - O `forwardAuth` só repassa ao serviço os cabeçalhos que o Guard devolve, mas deixa passar os que o cliente mandou. Sem o middleware que apaga o `X-User-Id` de entrada, um comprador poderia se passar por outro. O problema apareceu ao desenhar o fluxo, antes de existir código que confiasse no cabeçalho.
 - O `govulncheck` encontrou 9 vulnerabilidades da biblioteca padrão do Go 1.27.1 alcançáveis pelo Guard, todas corrigidas no 1.27.2. A regra de esperar duas semanas antes de adotar uma versão nova foi pensada para pacotes de terceiros; para uma correção de segurança oficial da própria linguagem, esperar seria manter falhas conhecidas abertas. A exceção ficou registrada no GUARD.md.
 - Recriar o Postgres derrubou as conexões abertas do Keycloak, e a primeira requisição depois disso deu erro 500. O Keycloak se recuperou sozinho na seguinte; é um efeito esperado de reiniciar o banco, e não uma dependência entre Keycloak e Guard.
+
+## v0.4: plataforma pronta para a compra (02/12/2026)
+
+Tudo o que a compra precisa em volta dela ficou pronto antes do Checkout e do Inventário: entrada protegida contra cambistas, observabilidade, deploy sem queda, CI com segurança e o caminho para rodar o kit de avaliação do professor. As tarefas do Projeto 03 viraram issues com dependências num quadro ([tarefas](../tarefas/README.md)), e os primeiros serviços de domínio (Estatísticas e Notificação, do Diego) já consomem o `TicketIssued`.
+
+```
+                   :8180
+Comprador ──► Traefik ── admissão (200 por vez) ── apaga X-User-Id ── Guard ×2 ──► Checkout, Inventário
+              │  │                                                   │ token (JWKS) + limite por conta (Redis)
+              │  └── pesos azul/verde (deploy-<serviço>.yml) ──► Estatísticas, Estatísticas-verde
+              └── /api/_teste (só no modo de avaliação) ──► Evaluation ──► rotas internas dos serviços
+
+Redis Streams (TicketIssued) ──► Estatísticas, Notificação (retry e DLQ)
+Todos ──► Prometheus (métricas por réplica), Jaeger (traces), Grafana (painéis)
+```
+
+O que foi verificado na prática:
+- Cambistas a 50 requisições por segundo por conta, misturados com fãs: 99,8% do excesso recusado e nenhum erro para os fãs. Uma réplica do Guard derrubada no meio da carga: nenhum erro. As duas: a compra é bloqueada. Keycloak parado: quem já tinha token continua ([TESTES.md](../TESTES.md#resultados)).
+- O Guard decide em 1 ms no p95 com cerca de 350 requisições por segundo, o salto a mais que o ADR-002 aceitou.
+- Deploy das Estatísticas com tráfego contínuo, passando por 10%, 50% e 100% na versão nova: 975 requisições, todas respondidas ([DEPLOY.md](../infra/DEPLOY.md)).
+- O kit de avaliação roda contra o nosso sistema com um comando, pela tradução de nomes e rotas do [ADR-011](../adr/0011-KIT-DE-AVALIACAO.md).
+- O CI testa e varre cada serviço só quando ele muda, com CodeQL, Trivy nas imagens, SBOM e busca de segredos ([CI.md](../infra/CI.md)). As imagens de terceiros caíram de 22 vulnerabilidades críticas para 1, com o risco aceito registrado.
+
+**Aprendizados:**
+- **Teste isolado na mesma máquina precisa isolar o Traefik também.** Uma segunda cópia do sistema, com outro nome de projeto, ainda tinha os containers enxergados pelo Traefik da primeira, que distribuía requisições entre as duas e respondia `504` de forma alternada. A cópia de teste passou a ter rede própria e um filtro de projeto no Traefik ([OBSERVABILIDADE.md](../infra/OBSERVABILIDADE.md)).
+- **Montar um arquivo no container prende a versão antiga.** O Traefik não percebia o `dynamic.yml` atualizado depois de um `git pull`, porque o Git troca o arquivo por outro e o container continua vendo o antigo. Montar a pasta inteira resolveu, e é isso que permite o deploy mudar os pesos sem reiniciar nada.
+- **O Traefik só roteia container saudável.** O script do kit recebia `404` logo depois de subir o serviço de avaliação; passou a esperar o healthcheck e a rota responder antes de começar.
+- **Um serviço com peso que cita um container em recriação derruba a rota inteira.** Por isso a troca total do deploy aponta só para a versão nova antes de recriar a antiga ([ADR-009](../adr/0009-DEPLOY-BLUE-GREEN-CANARY.md)).
+- **Quando as duas réplicas do Guard caem, o Traefik responde `500`, e não `503`.** A compra fica bloqueada, como o fail-closed prevê, mas o código diz "erro do servidor" em vez de "indisponível", e o kit de avaliação conta isso como erro. Corrigido no dia seguinte: a pergunta passa por uma rota interna do Traefik que só usa réplicas saudáveis e responde `503` quando não há nenhuma ([ADR-012](../adr/0012-GUARD-INDISPONIVEL-503.md)).
+- **Um consumidor com o nome da máquina perde as mensagens pendentes quando o container é recriado**, porque o nome muda e ninguém mais as reivindica. Achado na revisão da Notificação e registrado na issue #41.
+- **Ferramenta de segurança também é dependência.** A action oficial do Trivy teve um alerta de comprometimento; o CI passou a baixar o binário conferindo o checksum, e todas as actions ficaram fixadas pelo hash do commit.
+
+## v0.5: serviços de domínio e entrega do Projeto 03 (10/12/2026)
+
+Os serviços em volta da compra ficaram prontos e instrumentados: Pagamento simulado, Notificação, Estatísticas e o Inventário inteiro (eventos, mapa com cache, reserva, venda e liberação). Todos expõem métricas ao Prometheus e mandam traces ao Jaeger. O Checkout, que orquestra a compra (SAGA, Outbox, Circuit Breaker), ainda não entrou no repositório, então a compra de ponta a ponta e os testes que dependem dela (C2, R1 a R4) não rodaram até esta data.
+
+```
+                   :8180
+Comprador ──► Traefik ── admissão ── Guard ×2 ──► Checkout (pendente) ──► Inventário ──► Postgres (UPDATE condicional)
+              │                                         │                    └── mapa ──► Redis (cache 2 s) ──► Postgres
+              │                                         └──► Pagamento (schema payment, idempotente)
+              └── GET /api/events* ──► Inventário (sem Guard)
+
+Redis Streams (TicketIssued) ──► Notificação (Mailpit), Estatísticas (retry e DLQ)
+Todos ──► Prometheus, Jaeger
+```
+
+O que mudou em relação ao planejado:
+- **O Pagamento ganhou um schema próprio.** No C4 ele aparecia como sistema externo sem dado. Para a idempotência por `Idempotency-Key` sobreviver a um reinício (que é justamente o teste R3), ele passou a gravar as cobranças no schema `payment`, com usuário próprio, como os outros serviços.
+- **O tempo do hold do kit passou para o Postgres.** A carga do kit configurava 20 s só no processo que a recebia; com duas réplicas do Inventário, a outra continuaria com 300 s.
+- **O Inventário sobe sem o Redis.** Como o Redis só guarda cache, exigir ele para iniciar transformaria um cache num ponto de falha.
+
+O que foi verificado na prática:
+- Inventário contra Postgres real: 1.000 compradores no mesmo assento, exatamente 1 vencedor; cenário `corrida` do kit (500 compradores, 50 assentos), os 50 vendidos sem repetir; 200 pedidos de 4 assentos em ordens opostas, nenhum travamento ([INVENTARIO.md](../services/INVENTARIO.md#holds-segurar-renovar-vender-e-liberar)).
+- Mapa de assentos com o Redis parado: continuou respondendo `200`, direto do Postgres, e o cache voltou sozinho quando o Redis subiu.
+- Estatísticas no Compose: pedido repetido conta uma vez, evento quebrado vai para a DLQ depois de 3 tentativas, e com o Postgres parado por 25 s nenhuma mensagem se perdeu ([ESTATISTICAS.md](../services/ESTATISTICAS.md)).
+- O trace de uma leitura do mapa atravessa Traefik e Inventário com o mesmo `trace_id`, e as consultas ao Postgres e ao Redis aparecem como filhas.
+
+**Aprendizados:**
+- **Uma instrução SQL só resolve "tudo ou nada" sem transação aberta.** A reserva de vários assentos trava as linhas em ordem de `seat_id`, confere se todas estão livres e só então grava, numa ida ao banco. Sem a ordem fixa, dois pedidos que se cruzam (1-2-3-4 e 4-3-2-1) se travam um ao outro.
+- **Cliente Redis com fila offline transforma cache em gargalo.** Com a configuração padrão do ioredis, os comandos esperam numa fila enquanto o Redis está fora, e o mapa travaria em vez de cair para o Postgres. A falha precisa ser imediata para o fallback funcionar.
+- **Teste de integração que apaga dados não pode rodar em paralelo com outro.** A carga do kit substitui todos os eventos; rodando ao mesmo tempo que os testes de reserva, um apagava o evento do outro e a falha aparecia só às vezes.
+- **Pacote "auto-instrumentations" traz dependências demais.** No Inventário ele puxava cerca de 40 instrumentações e cinco vulnerabilidades no `npm audit`; as três instrumentações que o serviço usa bastaram, com o audit zerado.
+- **O caminho crítico concentrado num serviço só pesa no fim.** Todo o resto do sistema ficou pronto e testado, mas sem o orquestrador da compra não há como medir o cenário principal da proposta. Dividir o Checkout em partes que outra pessoa pudesse pegar cedo teria reduzido esse risco.

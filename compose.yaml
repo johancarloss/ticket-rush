@@ -8,18 +8,36 @@ services:
       - --providers.docker.exposedbydefault=false
       - --providers.docker.network=ticket-rush_edge
       - --entrypoints.web.address=:80
+      # Keycloak admin console, published only on 127.0.0.1 (issue #3)
+      - --entrypoints.admin.address=:8085
+      # Internal hop of forwardAuth to the Guard pool, only on the container's loopback (ADR-012). The X-Forwarded-*
+      # headers that forwardAuth sets come from Traefik itself, so they are trusted here
+      - --entrypoints.guard.address=127.0.0.1:8090
+      - --entrypoints.guard.forwardedheaders.trustedips=127.0.0.1/32
       - --api.dashboard=true
       - --api.insecure=true
       - --ping=true
-      - --providers.file.filename=/etc/traefik/dynamic.yml
+      # The folder is mounted, not the file: a git pull replaces the file, and a file mount keeps the old one
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      # Metrics on a separate entrypoint that is not published, so only Prometheus reaches them
+      - --entrypoints.metrics.address=:8082
+      - --metrics.prometheus=true
+      - --metrics.prometheus.entrypoint=metrics
+      - --metrics.prometheus.addrouterslabels=true
+      # Each request starts a trace here; traceparent is forwarded to the Guard and to the services
+      - --tracing.serviceName=traefik
+      - --tracing.otlp.http.endpoint=http://jaeger:4318/v1/traces
     ports:
       - "${TRAEFIK_HTTP_PORT:-8180}:80"
       - "127.0.0.1:${TRAEFIK_DASHBOARD_PORT:-8181}:8080"
+      - "127.0.0.1:${KEYCLOAK_ADMIN_PORT:-8185}:8085"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./infra/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./infra/traefik:/etc/traefik/dynamic:ro
     networks:
       - edge
+      - observability
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping"]
       interval: 10s
@@ -27,13 +45,14 @@ services:
       retries: 5
 
   postgres:
-    image: postgres:17.4-alpine
+    image: postgres:17.12-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_ADMIN_USER}
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
       POSTGRES_DB: ticketrush
       INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
       CHECKOUT_DB_PASSWORD: ${CHECKOUT_DB_PASSWORD}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD}
       NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
       STATS_DB_PASSWORD: ${STATS_DB_PASSWORD}
       KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
@@ -49,7 +68,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7.4.2-alpine
+    image: redis:7.4.12-alpine
     # AOF keeps stream messages across restarts (ADR-006)
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
@@ -63,7 +82,7 @@ services:
       retries: 10
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.1.4
+    image: quay.io/keycloak/keycloak:26.8.2
     command: ["start-dev", "--import-realm"]
     environment:
       KC_DB: postgres
@@ -74,6 +93,8 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
       KC_HTTP_RELATIVE_PATH: /auth
       KC_HOSTNAME: http://localhost:${TRAEFIK_HTTP_PORT:-8180}/auth
+      # The admin console builds its links with this address, which is only reachable from the machine itself
+      KC_HOSTNAME_ADMIN: http://localhost:${KEYCLOAK_ADMIN_PORT:-8185}/auth
       KC_PROXY_HEADERS: xforwarded
       KC_HEALTH_ENABLED: "true"
       KC_TEST_USERS_PASSWORD: ${KC_TEST_USERS_PASSWORD}
@@ -87,8 +108,20 @@ services:
       - data
     labels:
       - traefik.enable=true
+      # Public: login, tokens and public keys of the ticket-rush realm
       - traefik.http.routers.keycloak.rule=PathPrefix(`/auth`)
       - traefik.http.routers.keycloak.entrypoints=web
+      - traefik.http.routers.keycloak.service=keycloak
+      # Admin console and the master realm (where the admin logs in) answer 403 on the public entrypoint
+      - traefik.http.routers.keycloak-admin-blocked.rule=PathPrefix(`/auth/admin`) || PathPrefix(`/auth/realms/master`)
+      - traefik.http.routers.keycloak-admin-blocked.entrypoints=web
+      - traefik.http.routers.keycloak-admin-blocked.priority=100
+      - traefik.http.routers.keycloak-admin-blocked.middlewares=deny-all@file
+      - traefik.http.routers.keycloak-admin-blocked.service=keycloak
+      # The whole Keycloak on the admin entrypoint, published only on 127.0.0.1
+      - traefik.http.routers.keycloak-admin.rule=PathPrefix(`/auth`)
+      - traefik.http.routers.keycloak-admin.entrypoints=admin
+      - traefik.http.routers.keycloak-admin.service=keycloak
       - traefik.http.services.keycloak.loadbalancer.server.port=8080
     healthcheck:
       # The image has no curl; bash opens a TCP socket to the management port instead
@@ -106,16 +139,109 @@ services:
       KEYCLOAK_JWKS_URL: http://keycloak:8080/auth/realms/ticket-rush/protocol/openid-connect/certs
       TOKEN_ISSUER: http://localhost:${TRAEFIK_HTTP_PORT:-8180}/auth/realms/ticket-rush
       TOKEN_AUDIENCE: ticket-rush-api
+      # Purchase requests per second per account (ADR-002); counters live in Redis so both replicas share them
+      RATE_LIMIT_PER_SECOND: ${GUARD_RATE_LIMIT_PER_SECOND:-10}
+      REDIS_ADDR: redis:6379
+      OTEL_SERVICE_NAME: guard
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     deploy:
       # Two replicas so purchases keep working if one of them dies (ADR-002, fail-closed)
       replicas: 2
+    depends_on:
+      redis:
+        condition: service_healthy
     networks:
       - edge
+      - data
+      - observability
     healthcheck:
       test: ["CMD", "/guard", "-healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3
+
+  # Local SMTP sink for confirmation e-mails; web UI only on 127.0.0.1, SMTP only on the internal data network.
+  mailpit:
+    image: axllent/mailpit:v1.22.3
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8186}:8025"
+    networks:
+      - data
+
+  # Consumes TicketIssued from Redis Streams (ADR-006). No Traefik labels: nobody outside the Compose networks calls it.
+  notification:
+    build: ./services/notification
+    image: ticket-rush/notification:dev
+    environment:
+      DATABASE_URL: postgres://notification_svc:${NOTIFICATION_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_ADDR: redis:6379
+      SMTP_ADDR: mailpit:1025
+      SMTP_FROM: no-reply@ticketrush.local
+      OTEL_SERVICE_NAME: notification
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/notification", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  payment:
+    build: ./services/payment
+    image: ticket-rush/payment:dev
+    environment:
+      DATABASE_URL: postgres://payment_svc:${PAYMENT_DB_PASSWORD}@postgres:5432/ticketrush
+      PAYMENT_FAIL_RATE: ${PAYMENT_FAIL_RATE:-0}
+      PAYMENT_LATENCY_MS: ${PAYMENT_LATENCY_MS:-0}
+      PAYMENT_ERROR_AFTER_CHARGE_RATE: ${PAYMENT_ERROR_AFTER_CHARGE_RATE:-0}
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
+      OTEL_SERVICE_NAME: payment
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/payment", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # Test routes of the course's evaluation kit (ADR-011). Only starts with: docker compose --profile evaluation up -d
+  evaluation:
+    profiles: ["evaluation"]
+    build: ./services/evaluation
+    image: ticket-rush/evaluation:dev
+    environment:
+      # Without it the service refuses to start; the kit's adapter sends the same value in X-Chave-Teste
+      EVALUATION_KEY: ${EVALUATION_KEY:-}
+      INVENTORY_URL: http://inventory:8080
+      CHECKOUT_URL: http://checkout:8080
+      PAYMENT_URL: http://payment:8080
+    networks:
+      - edge
+      - data
+    healthcheck:
+      test: ["CMD", "/evaluation", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.evaluation.rule=PathPrefix(`/api/_teste`)
+      - traefik.http.routers.evaluation.entrypoints=web
+      - traefik.http.routers.evaluation.service=evaluation
+      - traefik.http.services.evaluation.loadbalancer.server.port=8080
 
   # Temporary route to exercise the Guard end to end until the real services exist.
   # traefik/whoami echoes back the request it received, including the headers set by the middlewares.
@@ -130,10 +256,161 @@ services:
       - traefik.http.routers.whoami.middlewares=buyer-auth@file
       - traefik.http.services.whoami.loadbalancer.server.port=80
 
+  # Sales counters per event, fed by TicketIssued from Redis Streams (ADR-006).
+  stats:
+    build: ./services/stats
+    image: ticket-rush/stats:dev
+    environment:
+      DATABASE_URL: postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_ADDR: redis:6379
+      OTEL_SERVICE_NAME: stats
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/stats", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      # Organizers only: the Guard checks the token and the service checks the organizer role
+      - traefik.http.routers.stats.rule=PathPrefix(`/api/stats`)
+      - traefik.http.routers.stats.entrypoints=web
+      - traefik.http.routers.stats.middlewares=buyer-auth@file
+      - traefik.http.routers.stats.service=stats
+      - traefik.http.services.stats.loadbalancer.server.port=8080
+
+  # Second slot of the Statistics service, started only during a deploy (scripts/deploy.sh, ADR-009). It answers on the
+  # same route once the deploy file shifts traffic to it; without that file every request keeps going to "stats".
+  stats-green:
+    profiles: ["deploy"]
+    build: ./services/stats
+    image: ${STATS_GREEN_IMAGE:-ticket-rush/stats:green}
+    environment:
+      DATABASE_URL: postgres://stats_svc:${STATS_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_ADDR: redis:6379
+      OTEL_SERVICE_NAME: stats
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "/stats", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.stats-green.loadbalancer.server.port=8080
+
+  inventory:
+    build: ./services/inventory
+    image: ticket-rush/inventory:dev
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://inventory_svc:${INVENTORY_DB_PASSWORD}@postgres:5432/ticketrush
+      REDIS_URL: ${INVENTORY_REDIS_URL:-redis://redis:6379}
+      OTEL_SERVICE_NAME: inventory
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      EVALUATION_MODE: ${EVALUATION_MODE:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.inventory-public.rule=PathPrefix(`/api/events`) && Method(`GET`)
+      - traefik.http.routers.inventory-public.entrypoints=web
+      - traefik.http.routers.inventory-public.service=inventory
+      - traefik.http.routers.inventory-organizer.rule=Path(`/api/events`) && Method(`POST`)
+      - traefik.http.routers.inventory-organizer.entrypoints=web
+      - traefik.http.routers.inventory-organizer.middlewares=buyer-auth@file
+      - traefik.http.routers.inventory-organizer.service=inventory
+      - traefik.http.services.inventory.loadbalancer.server.port=8080
+
+  # Observability (ADR-010). The three panels are published only on 127.0.0.1, like the Traefik dashboard.
+  prometheus:
+    image: prom/prometheus:v3.15.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-8183}:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  jaeger:
+    # Jaeger v2 is built on the OpenTelemetry Collector and receives OTLP directly (4317 gRPC, 4318 HTTP).
+    # The all-in-one image keeps traces in memory, which is enough for test runs.
+    image: jaegertracing/jaeger:2.22.0
+    ports:
+      - "127.0.0.1:${JAEGER_UI_PORT:-8184}:16686"
+    networks:
+      - observability
+
+  grafana:
+    image: grafana/grafana:13.2.6
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-8182}:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
 networks:
   edge:
   data:
+  observability:
 
 volumes:
   postgres-data:
   redis-data:
+  prometheus-data:
+  grafana-data:

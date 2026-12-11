@@ -1,6 +1,6 @@
 # Redis
 
-Um Redis 7.4 com três papéis: cache do mapa de assentos ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)), contadores do Guard ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)) e streams de eventos ([ADR-006](../adr/0006-REDIS-STREAMS.md)).
+Um Redis 7.4 (`redis:7.4.12-alpine`) com três papéis: cache do mapa de assentos ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)), contadores do Guard ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)) e streams de eventos ([ADR-006](../adr/0006-REDIS-STREAMS.md)).
 
 ## Papéis e chaves
 
@@ -33,6 +33,9 @@ CONFIG GET appendonly                 # appendonly yes
 XINFO GROUPS tickets.issued           # consumer groups e mensagens pendentes
 XPENDING tickets.issued notification  # mensagens entregues e não confirmadas
 XLEN tickets.issued.dead              # quantas mensagens foram para a DLQ
+XRANGE tickets.issued.dead - +        # listar todas as mensagens na DLQ
 ```
+
+Cada entrada em `tickets.issued.dead` guarda cinco campos: `payload` (o JSON original), `source_id` (ID da mensagem em `tickets.issued`), `group` (`notification` ou `stats`), `attempts` (número de tentativas antes do descarte) e `error` (motivo da última falha).
 
 O Redis não tem porta publicada na máquina nem senha; ele só é alcançável pela rede interna `data`. Uma senha (`requirepass`) entra quando os serviços começarem a usá-lo.

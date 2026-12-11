@@ -3,3 +3,15 @@ node_modules/
 *.log
 dist/
 .render/
+# Access and refresh tokens of the load-test accounts (bots/README.md)
+tokens*.json
+sbom-*.cdx.json
+
+# Clone of the evaluation kit and its results (kit-avaliacao/run.sh)
+kit-avaliacao/kit/
+
+# Deploy state written by scripts/deploy.sh (ADR-009)
+infra/traefik/deploy-*.yml
+
+# Raw output of the entry load tests (bots/k6/README.md); the summaries go to docs/TESTES.md
+bots/k6/resultados/

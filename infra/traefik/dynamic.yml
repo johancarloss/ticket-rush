@@ -1,5 +1,24 @@
 # Middlewares shared by every route that requires a logged-in buyer (ADR-002).
 http:
+  # Internal route used only by guard-auth: entrypoint "guard" listens on the container's loopback (ADR-012).
+  routers:
+    guard-pool:
+      entryPoints: [guard]
+      rule: PathPrefix(`/verify`)
+      service: guard-pool
+
+  services:
+    guard-pool:
+      loadBalancer:
+        servers:
+          - url: http://guard:8080
+        # A replica that stops answering /health leaves the pool within about a second; with no server left the
+        # route answers 503 "no available server".
+        healthCheck:
+          path: /health
+          interval: 1s
+          timeout: 500ms
+
   middlewares:
     # A client could send its own identity headers; drop them so only the values set by the Guard reach the services.
     strip-identity:
@@ -8,15 +27,36 @@ http:
           X-User-Id: ""
           X-User-Roles: ""
 
+    # The question goes to Traefik's own internal entrypoint, which balances it over the healthy Guard replicas
+    # (guard-pool below). With none healthy Traefik answers 503 itself: purchases stay blocked (fail-closed), and the
+    # response says "unavailable" instead of the 500 forwardAuth gives when it cannot reach the address (ADR-012).
     guard-auth:
       forwardAuth:
-        address: http://guard:8080/verify
+        address: http://127.0.0.1:8090/verify
         authResponseHeaders:
           - X-User-Id
           - X-User-Roles
 
+    # Admission control (issue #85): at most this many purchase requests in flight at once, for the whole system.
+    # Above it the request gets 429 right away, instead of waiting in a queue until it times out. Grouping by the
+    # Host header makes the limit global: the default would be one limit per client IP, and a load test or a crowd
+    # behind one NAT comes from few IPs. The value is calibrated with the evaluation kit (docs/infra/TRAEFIK.md).
+    purchase-admission:
+      inFlightReq:
+        amount: 200
+        sourceCriterion:
+          requestHost: true
+
+    # Answers 403 to every client. Requests reaching Traefik never come from its own loopback, so nothing passes;
+    # used on the public entrypoint for paths that only the machine itself may open (issue #3).
+    deny-all:
+      ipAllowList:
+        sourceRange:
+          - 127.0.0.1/32
+
     buyer-auth:
       chain:
         middlewares:
+          - purchase-admission
           - strip-identity
           - guard-auth

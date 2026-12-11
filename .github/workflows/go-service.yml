@@ -1,0 +1,69 @@
+# Checks shared by every Go service. Called from ci.yml with the service folder and image name.
+name: Go service
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: Service folder, for example services/guard
+        required: true
+        type: string
+      image:
+        description: Image name used for the test build
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.path }}
+    env:
+      # Passed through the environment instead of ${{ }} inside the scripts, so a value can never become shell code
+      # (CodeQL actions/code-injection).
+      IMAGE: ticket-rush/${{ inputs.image }}:ci
+      SBOM: sbom-${{ inputs.image }}.cdx.json
+    steps:
+      # Actions are pinned to a commit hash: a tag can be moved to point at different code, a hash cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The Go version comes from the toolchain line of each service's go.mod
+          go-version-file: ${{ inputs.path }}/go.mod
+          cache-dependency-path: ${{ inputs.path }}/go.sum
+      - name: Formatting
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: go vet ./...
+      - name: Tests
+        run: go test -race ./...
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+      - name: Docker image
+        # Tools that run outside Compose (the load bots) have no image
+        if: inputs.image != ''
+        run: docker build -t "$IMAGE" .
+      # DevSecOps (docs/infra/CI.md): vulnerabilities with a fix available fail the PR; the SBOM is kept as an artifact.
+      - name: Install Trivy (checksum verified)
+        if: inputs.image != ''
+        run: $GITHUB_WORKSPACE/scripts/install-trivy.sh "$RUNNER_TEMP/bin"
+      - name: Image vulnerabilities
+        if: inputs.image != ''
+        run: >-
+          "$RUNNER_TEMP/bin/trivy" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          "$IMAGE"
+      - name: SBOM
+        if: inputs.image != ''
+        run: >-
+          "$RUNNER_TEMP/bin/trivy" image --format cyclonedx --output "$SBOM" "$IMAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.image != ''
+        with:
+          name: sbom-${{ inputs.image }}
+          path: ${{ inputs.path }}/sbom-${{ inputs.image }}.cdx.json
