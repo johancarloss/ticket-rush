@@ -5,6 +5,7 @@ export interface CheckoutConfig {
   inventoryUrl: string;
   paymentUrl: string;
   httpClientTimeoutMs: number;
+  holdTtlSeconds: number;
   evaluationMode: boolean;
 }
 
@@ -41,6 +42,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     throw new Error("HTTP_CLIENT_TIMEOUT_MS must be an integer between 50 and 120000");
   }
 
+  const evaluationMode = env.EVALUATION_MODE === "true";
+  const defaultHoldTtl = evaluationMode ? "20" : "300";
+  const holdTtlSeconds = Number(env.HOLD_TTL_SECONDS ?? defaultHoldTtl);
+  if (!Number.isInteger(holdTtlSeconds) || holdTtlSeconds < 1 || holdTtlSeconds > 3600) {
+    throw new Error("HOLD_TTL_SECONDS must be an integer between 1 and 3600");
+  }
+
   return {
     port: readPort(env.PORT),
     databaseUrl,
@@ -48,6 +56,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     inventoryUrl: readBaseUrl("INVENTORY_URL", env.INVENTORY_URL, "http://inventory:8080"),
     paymentUrl: readBaseUrl("PAYMENT_URL", env.PAYMENT_URL, "http://payment:8080"),
     httpClientTimeoutMs: timeoutMs,
-    evaluationMode: env.EVALUATION_MODE === "true",
+    holdTtlSeconds,
+    evaluationMode,
   };
 }

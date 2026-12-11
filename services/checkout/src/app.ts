@@ -7,18 +7,24 @@ import {
   toPublicOrderDto,
   type OrderRepository,
 } from "./orders-repository.js";
+import { ReservationService } from "./reservation-service.js";
+
+const MAX_BODY_BYTES = 64 * 1024;
 
 export interface AppDependencies {
   logger: Logger;
   orderRepository?: OrderRepository;
   inventoryClient?: InventoryClient;
   paymentClient?: PaymentClient;
+  reservationService?: ReservationService;
   evaluationMode?: boolean;
+  holdTtlSeconds?: number;
 }
 
 type RouteResult = {
   status: number;
   route: string;
+  headers?: Record<string, string>;
   body?: Record<string, unknown>;
   userId?: string;
 };
@@ -36,13 +42,41 @@ function readHeader(request: IncomingMessage, name: string): string | undefined 
   return undefined;
 }
 
+async function readJsonBody(request: IncomingMessage): Promise<
+  { ok: true; value: unknown } | { ok: false; message: string }
+> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_BODY_BYTES) {
+      return { ok: false, message: "request body is too large" };
+    }
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw.length === 0) {
+    return { ok: false, message: "request body must not be empty" };
+  }
+  try {
+    return { ok: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { ok: false, message: "request body must be valid JSON" };
+  }
+}
+
 function respond(response: ServerResponse, result: RouteResult): void {
+  const extraHeaders = result.headers ?? {};
   if (result.body === undefined) {
-    response.writeHead(result.status);
+    response.writeHead(result.status, extraHeaders);
     response.end();
     return;
   }
-  response.writeHead(result.status, { "content-type": "application/json; charset=utf-8" });
+  response.writeHead(result.status, {
+    "content-type": "application/json; charset=utf-8",
+    ...extraHeaders,
+  });
   response.end(JSON.stringify(result.body));
 }
 
@@ -66,6 +100,7 @@ async function handle(
   request: IncomingMessage,
   url: URL,
   deps: AppDependencies,
+  reservationService: ReservationService | undefined,
   evaluationMode: boolean,
 ): Promise<RouteResult> {
   const { pathname } = url;
@@ -98,15 +133,59 @@ async function handle(
       if (typeof auth !== "string") {
         return auth;
       }
-      request.resume();
+      if (!reservationService) {
+        request.resume();
+        return {
+          status: 501,
+          route: "/api/orders",
+          userId: auth,
+          body: {
+            error: "not_implemented",
+            message: "order reservation service is not configured",
+          },
+        };
+      }
+
+      const idempotencyKey = readHeader(request, "idempotency-key");
+      if (!idempotencyKey) {
+        request.resume();
+        return {
+          status: 400,
+          route: "/api/orders",
+          userId: auth,
+          body: {
+            error: "missing_idempotency_key",
+            message: "Idempotency-Key header is required",
+          },
+        };
+      }
+
+      const bodyRes = await readJsonBody(request);
+      if (!bodyRes.ok) {
+        return {
+          status: 400,
+          route: "/api/orders",
+          userId: auth,
+          body: {
+            error: "invalid_request",
+            message: bodyRes.message,
+          },
+        };
+      }
+
+      const outcome = await reservationService.reserveOrder({
+        authenticatedUserId: auth,
+        authorizationHeader: readHeader(request, "authorization"),
+        idempotencyKey,
+        rawBody: bodyRes.value,
+      });
+
       return {
-        status: 501,
+        status: outcome.status,
         route: "/api/orders",
+        headers: outcome.headers,
+        body: outcome.body,
         userId: auth,
-        body: {
-          error: "not_implemented",
-          message: "order reservation is not implemented yet",
-        },
       };
     }
   }
@@ -212,10 +291,22 @@ async function handle(
 
 export function createAppServer(deps: AppDependencies): Server {
   const evaluationMode = deps.evaluationMode ?? false;
+  const holdTtlSeconds = deps.holdTtlSeconds ?? (evaluationMode ? 20 : 300);
+  const reservationService =
+    deps.reservationService ??
+    (deps.orderRepository && deps.inventoryClient
+      ? new ReservationService({
+          orderRepository: deps.orderRepository,
+          inventoryClient: deps.inventoryClient,
+          logger: deps.logger,
+          evaluationMode,
+          holdTtlSeconds,
+        })
+      : undefined);
 
   return createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
-    void handle(request, url, deps, evaluationMode)
+    void handle(request, url, deps, reservationService, evaluationMode)
       .then((result) => {
         const logFields: Record<string, unknown> = {
           method: request.method ?? "UNKNOWN",
