@@ -83,6 +83,17 @@ Além dos testes da própria lógica, cada serviço cobre os casos que a arquite
 
 O C2 também é a carga de fundo dos testes de resiliência: as falhas da próxima seção são injetadas com ele rodando.
 
+### Compra ponta a ponta (#53)
+
+Use uma instância local do Compose para testes. Na raiz do repositório, com o `.env` de desenvolvimento configurado:
+
+```bash
+EVALUATION_MODE=true docker compose up -d --build --wait traefik keycloak guard inventory checkout payment notification stats mailpit jaeger
+node --env-file=.env scripts/checkout/purchase-e2e.mjs
+```
+
+O script obtém tokens reais do Keycloak e cria um evento novo pelo Traefik. Confere as quatro vendas no mapa, o pedido `CONFIRMED`, o e-mail no Mailpit e o contador do evento. Depois simula uma recusa, confere o cancelamento e a liberação, e exige `422 seat_limit` para uma quinta reserva pelo comprador original. Todos os cenários usam recursos novos, sem resetar dados anteriores. O workflow **Checkout integration** executa a compra em seu próprio Compose.
+
 ## Resiliência
 
 | # | Falha injetada | Como | Resultado esperado | Métrica | Origem | Responsável | Issue |
