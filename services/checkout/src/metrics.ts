@@ -1,4 +1,5 @@
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from "prom-client";
+import { poolMetrics } from "./db-pool.js";
 import type { OrderRepository } from "./orders-repository.js";
 import { ORDER_STATUSES } from "./state-machine.js";
 
@@ -29,6 +30,7 @@ export function createCheckoutMetrics(orders?: OrderRepository) {
   const registry = new Registry();
   collectDefaultMetrics({ register: registry });
   registry.registerMetric(sagaDuration);
+  poolMetrics.forEach((metric) => registry.registerMetric(metric));
 
   const httpRequests = new Counter({
     name: "checkout_http_requests_total",

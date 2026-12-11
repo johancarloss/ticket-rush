@@ -1,7 +1,9 @@
 import client from "prom-client";
+import { poolMetrics } from "./db-pool.js";
 
 export const registry = new client.Registry();
 client.collectDefaultMetrics({ register: registry });
+poolMetrics.forEach((metric) => registry.registerMetric(metric));
 
 export const httpRequests = new client.Counter({
   name: "inventory_http_requests_total",

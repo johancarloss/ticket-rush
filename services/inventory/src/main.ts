@@ -1,5 +1,5 @@
-import { Pool } from "pg";
 import { Redis } from "ioredis";
+import { createPool } from "./db-pool.js";
 import { createAppServer } from "./app.js";
 import { createLogger } from "./logger.js";
 import { runMigrations } from "./migrate.js";
@@ -43,7 +43,7 @@ async function closeServer(server: ReturnType<typeof createAppServer>): Promise<
 
 async function start(): Promise<void> {
   const logger = createLogger();
-  const pool = new Pool({ connectionString: requiredEnv("DATABASE_URL") });
+  const pool = createPool({ connectionString: requiredEnv("DATABASE_URL") });
   const redis = new Redis(process.env.REDIS_URL ?? "redis://redis:6379", {
     lazyConnect: true,
     connectTimeout: 5000,

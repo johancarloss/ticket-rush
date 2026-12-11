@@ -1,5 +1,5 @@
 import { Redis } from "ioredis";
-import { Pool } from "pg";
+import { createPool } from "./db-pool.js";
 import { createAppServer } from "./app.js";
 import { InventoryClient } from "./clients/inventory.js";
 import { PaymentClient } from "./clients/payment.js";
@@ -29,7 +29,7 @@ async function start(): Promise<void> {
   const logger = createLogger();
   const config = loadConfig();
 
-  const pool = new Pool({ connectionString: config.databaseUrl });
+  const pool = createPool({ connectionString: config.databaseUrl });
   const redis = new Redis(config.redisUrl, {
     lazyConnect: true,
     connectTimeout: 5000,
