@@ -94,6 +94,42 @@ async function withCheckoutAndMockInventory(options, run) {
   }
 }
 
+test("an interrupted reservation replays as unavailable after its claim expires", async () => {
+  await withCheckoutAndMockInventory({}, async ({ checkoutUrl, orderRepository, getHoldCalls }) => {
+    const claim = await orderRepository.claimOrderReservation({
+      eventId: "E1",
+      userId: "buyer-1",
+      buyerEmail: null,
+      idempotencyKey: "interrupted",
+      requestFingerprint: JSON.stringify({ event_id: "E1", seat_ids: ["S1"] }),
+      seatIds: ["S1"],
+      holdUntil: new Date(Date.now() - 1000),
+      now: new Date(Date.now() - 21_000),
+    });
+    assert.equal(claim.kind, "created");
+
+    const response = await fetch(`${checkoutUrl}/api/orders`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-user-id": "buyer-1",
+        "idempotency-key": "interrupted",
+      },
+      body: JSON.stringify({ event_id: "E1", seat_ids: ["S1"] }),
+    });
+    assert.equal(response.status, 409);
+    assert.equal(response.headers.get("idempotent-replayed"), "true");
+    assert.equal((await response.json()).error, "seat_unavailable");
+    assert.equal(getHoldCalls(), 0);
+    assert.equal(await orderRepository.finalizeOrderHold(
+      claim.order.orderId, [{ seatId: "S1", priceCents: 45000 }], new Date(Date.now() + 20_000),
+    ), null);
+    const stored = await orderRepository.findById(claim.order.orderId);
+    assert.equal(stored.held, false);
+    assert.equal(stored.seats[0].priceCents, 0);
+  });
+});
+
 test("POST /api/orders reserves up to 4 seats, sums prices from Inventory, and refuses 5th seat with 422", async () => {
   await withCheckoutAndMockInventory(
     { prices: { S1: 30000, S2: 45000, S3: 50000, S4: 50000 } },

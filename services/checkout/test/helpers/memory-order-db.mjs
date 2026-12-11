@@ -286,7 +286,7 @@ export class SerializedMemoryOrderDb {
     if (normalized.startsWith("UPDATE checkout.orders SET held = TRUE")) {
       const [orderId, totalCents, holdUntil, now] = values;
       const row = this.orders.get(String(orderId));
-      if (!row) {
+      if (!row || row.status !== "RESERVED" || row.held || !row.hold_until || row.hold_until <= now) {
         return { rows: [], rowCount: 0 };
       }
       row.held = true;

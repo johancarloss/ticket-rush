@@ -7,6 +7,7 @@ import {
   type OrderRecord,
   type OrderRepository,
 } from "./orders-repository.js";
+import { isReservationExpired } from "./state-machine.js";
 
 export interface HttpOutcome {
   status: number;
@@ -136,6 +137,10 @@ function buildRequestFingerprint(eventId: string, seatIds: string[]): string {
   });
 }
 
+function isPendingClaim(order: OrderRecord): boolean {
+  return order.status === "RESERVED" && !order.held && !isReservationExpired(order);
+}
+
 function replaySettledOrder(order: OrderRecord): HttpOutcome {
   if (order.held) {
     return {
@@ -194,7 +199,7 @@ export class ReservationService {
       if (!current) {
         return null;
       }
-      if (current.held || current.status !== "RESERVED") {
+      if (!isPendingClaim(current)) {
         return current;
       }
       await sleep(15);
@@ -272,7 +277,7 @@ export class ReservationService {
       }
 
       if (claim.kind === "existing") {
-        if (claim.order.held || claim.order.status !== "RESERVED") {
+        if (!isPendingClaim(claim.order)) {
           return replaySettledOrder(claim.order);
         }
         const settled = await this.waitForSettledClaim(claim.order.orderId);
@@ -280,7 +285,7 @@ export class ReservationService {
           // Leader deleted unheld claim after transient failure; retry claiming once.
           continue;
         }
-        if (!settled.held && settled.status === "RESERVED") {
+        if (isPendingClaim(settled)) {
           return {
             status: 503,
             body: {
@@ -319,6 +324,12 @@ export class ReservationService {
           pricedSeats,
           finalizedHoldUntil,
         );
+        if (!finalized) {
+          return {
+            status: 409,
+            body: { error: "seat_unavailable", message: "reservation expired before the hold could be recorded" },
+          };
+        }
 
         return {
           status: 201,
