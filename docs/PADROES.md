@@ -9,6 +9,7 @@ Padrões da seção 5 do enunciado aplicados no Ticket Rush, com o problema que 
 | Confiabilidade | SAGA com orquestração | A compra passa por Inventário e Pagamento, com bancos separados; se o pagamento falhar depois da reserva, o assento precisa ser liberado sem uma transação única | [ADR-001](adr/0001-SAGA-HIBRIDA.md) | Pendente: depende do Checkout |
 | Confiabilidade | Coreografia | Depois da compra, Notificação e Estatísticas reagem ao evento `TicketIssued` sem o Checkout saber quem são | [ADR-001](adr/0001-SAGA-HIBRIDA.md), [ADR-006](adr/0006-REDIS-STREAMS.md) | Consumidores prontos (Notificação e Estatísticas); falta o Checkout publicar |
 | Confiabilidade | Transactional Outbox | O Checkout pode cair entre gravar CONFIRMED e publicar o evento; o evento é gravado na mesma transação e publicado depois | [ADR-001](adr/0001-SAGA-HIBRIDA.md) | Pendente: depende do Checkout |
+| Confiabilidade | Circuit Breaker | Falhar rápido quando Inventário ou Pagamento fica indisponível | [ADR-008](adr/0008-CIRCUIT-BREAKER.md) | Implementado no Checkout |
 | Confiabilidade | Retry e DLQ | Um consumidor que falha não pode perder a mensagem nem travar as outras; após 3 falhas ela vai para um stream de mensagens mortas | [ADR-006](adr/0006-REDIS-STREAMS.md) | Implementado na Notificação e nas Estatísticas; DLQ testada no Compose |
 | Desempenho | Queues / PubSub / Messaging Fanout | Um evento, vários consumidores, cada um no seu ritmo (consumer groups do Redis Streams) | [ADR-006](adr/0006-REDIS-STREAMS.md) | Implementado (dois consumer groups no mesmo stream) |
 | Desempenho | Cache-Aside | Milhares de compradores consultando o mapa de assentos ao mesmo tempo | [ADR-004](adr/0004-CONTROLE-DO-HOLD.md) | Implementado no mapa de assentos; testado com o Redis parado |
@@ -19,12 +20,6 @@ Padrões da seção 5 do enunciado aplicados no Ticket Rush, com o problema que 
 | Segurança | DevSecOps | Vulnerabilidades no código, nas dependências e nas imagens só aparecem depois do deploy; cada PR passa por CodeQL, `govulncheck`/`npm audit`, Trivy na imagem e gera o SBOM | [CI.md](infra/CI.md#devsecops) | Implementado no CI |
 | Segurança | Observabilidade | Saber onde a compra ficou lenta ou falhou atravessando vários serviços | [ADR-010](adr/0010-OBSERVABILIDADE.md), [OBSERVABILIDADE.md](infra/OBSERVABILIDADE.md) | Métricas e traces em Guard, Inventário, Pagamento, Notificação e Estatísticas; painéis e alerta de estorno pendentes (#47) |
 | Deployment | Blue-Green e Canary | Publicar versões novas durante a venda sem derrubar o sistema e testando a versão nova com uma parte do tráfego primeiro; dois slots por serviço e divisão por peso no Traefik | [ADR-009](adr/0009-DEPLOY-BLUE-GREEN-CANARY.md), [DEPLOY.md](infra/DEPLOY.md) | Implementado; testado nas Estatísticas com tráfego contínuo |
-
-## Previstos, ainda não implementados
-
-| Área | Padrão | Uso previsto |
-|---|---|---|
-| Confiabilidade | Circuit Breaker | No Checkout (#38), para a chamada síncrona ao Inventário e ao Pagamento: se o outro lado não responde, falhar rápido em vez de prender conexões ([C4 nível 2](architecture/C4-2-CONTAINERS.md)) |
 
 ## Conceitos usados como justificativa
 

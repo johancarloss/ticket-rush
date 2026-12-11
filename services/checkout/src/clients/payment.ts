@@ -1,4 +1,5 @@
 import { readBaseUrl } from "../config.js";
+import { CircuitBreaker } from "./circuit-breaker.js";
 import { requestJson } from "./http.js";
 
 export type PaymentSimulationMode = "approve" | "decline" | "delay";
@@ -43,6 +44,7 @@ export interface PaymentClientOptions {
 export class PaymentClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
+  private readonly breaker = new CircuitBreaker("payment");
 
   constructor(options: PaymentClientOptions = {}) {
     this.baseUrl = readBaseUrl("PAYMENT_URL", options.baseUrl ?? process.env.PAYMENT_URL, "http://payment:8080");
@@ -59,6 +61,7 @@ export class PaymentClient {
       method: "POST",
       url: `${this.baseUrl}/charges`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers: {
         ...headers,
         "Idempotency-Key": idempotencyKey,
@@ -74,6 +77,7 @@ export class PaymentClient {
       method: "GET",
       url: `${this.baseUrl}/charges?${query.toString()}`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
     });
   }
@@ -88,6 +92,7 @@ export class PaymentClient {
       method: "POST",
       url: `${this.baseUrl}/refunds`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers: {
         ...headers,
         "Idempotency-Key": idempotencyKey,

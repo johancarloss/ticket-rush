@@ -9,6 +9,35 @@ import { createLogger } from "../dist/logger.js";
 import { OrderRepository } from "../dist/orders-repository.js";
 import { SerializedMemoryOrderDb } from "./helpers/memory-order-db.mjs";
 
+test("an open Payment circuit leaves the purchase in PAYING without sending a charge", async () => {
+  await withFullSagaHarness({ failCharge500: true }, async ({
+    checkoutUrl, paymentClient, paymentCharges, orderRepository, setFailCharge500,
+  }) => {
+    const charge = { order_id: "99", amount_cents: 1000, currency: "BRL" };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await assert.rejects(paymentClient.createCharge("seed", charge), { status: 500 });
+    }
+    setFailCharge500(false);
+    const headers = { "content-type": "application/json", "x-user-id": "buyer" };
+    const reserved = await fetch(`${checkoutUrl}/api/orders`, {
+      method: "POST",
+      headers: { ...headers, "idempotency-key": "reserve" },
+      body: JSON.stringify({ event_id: "E1", seat_ids: ["X1"] }),
+    });
+    assert.equal(reserved.status, 201);
+    const { order_id: orderId } = await reserved.json();
+    const paid = await fetch(`${checkoutUrl}/api/orders/${orderId}/pay`, {
+      method: "POST",
+      headers: { ...headers, "idempotency-key": "pay" },
+      body: JSON.stringify({ method: "pix" }),
+    });
+    assert.equal(paid.status, 202);
+    assert.equal((await paid.json()).status, "PAYING");
+    assert.equal((await orderRepository.findById(orderId)).status, "PAYING");
+    assert.equal(paymentCharges.length, 0);
+  });
+});
+
 async function withFullSagaHarness(options, run) {
   const seatState = new Map(); // key `${event_id}:${seat_id}` -> { status: 'held'|'sold', buyerId }
   let failSell = options.failSell ?? false;
@@ -181,6 +210,7 @@ async function withFullSagaHarness(options, run) {
       seatState,
       inventoryCalls,
       paymentCharges,
+      paymentClient,
       setFailSell: (v) => { failSell = v; },
       setFailRenew: (v) => { failRenew = v; },
       setFailCharge500: (v) => { failCharge500 = v; },

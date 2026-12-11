@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { UpstreamHttpError } from "../dist/clients/http.js";
 import { InventoryClient } from "../dist/clients/inventory.js";
 import { PaymentClient } from "../dist/clients/payment.js";
+import { CircuitBreaker, CircuitOpenError } from "../dist/clients/circuit-breaker.js";
 
 async function withMockUpstream(handler, run) {
   const server = createServer(async (req, res) => {
@@ -29,6 +30,65 @@ async function withMockUpstream(handler, run) {
     });
   }
 }
+
+test("slow Payment opens its circuit and requests fail locally while Inventory stays available", async () => {
+  let paymentRequests = 0;
+  await withMockUpstream((req, res) => {
+    if (req.url.startsWith("/charges")) {
+      paymentRequests++;
+      return;
+    }
+    res.end(JSON.stringify({ name: "Show" }));
+  }, async (baseUrl) => {
+    const payment = new PaymentClient({ baseUrl, timeoutMs: 150 });
+    const inventory = new InventoryClient({ baseUrl });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await assert.rejects(payment.listChargesByOrder("7"), { name: "TimeoutError" });
+    }
+    await assert.rejects(payment.listChargesByOrder("7"), CircuitOpenError);
+    assert.equal(paymentRequests, 3);
+    assert.equal((await inventory.getEvent("event")).name, "Show");
+  });
+});
+
+test("the circuit admits one probe, reopens on failure, and ignores stale failures", async () => {
+  let now = 0;
+  const breaker = new CircuitBreaker("payment", () => now, 1, 5000);
+  const run = (operation) => breaker.execute(operation, () => true);
+  const failure = new Error("offline");
+  let failStale;
+  const stale = run(() => new Promise((_, reject) => { failStale = reject; }));
+  await assert.rejects(run(async () => { throw failure; }), failure);
+  now = 5000;
+  let finishProbe;
+  const probe = run(() => new Promise((resolve) => { finishProbe = resolve; }));
+  await assert.rejects(run(async () => true), CircuitOpenError);
+  finishProbe(true);
+  assert.equal(await probe, true);
+  failStale(failure);
+  await assert.rejects(stale, failure);
+  assert.equal(await run(async () => true), true);
+  await assert.rejects(run(async () => { throw failure; }), failure);
+  now += 5000;
+  await assert.rejects(run(async () => { throw failure; }), failure);
+  await assert.rejects(run(async () => true), CircuitOpenError);
+});
+
+test("domain conflicts do not open the inventory circuit", async () => {
+  let requests = 0;
+  await withMockUpstream((_, res) => {
+    requests++;
+    res.writeHead(409);
+    res.end(JSON.stringify({ error: "seat_unavailable" }));
+  }, async (baseUrl) => {
+    const inventory = new InventoryClient({ baseUrl });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await assert.rejects(inventory.holdSeats({ event_id: "event", buyer_id: "buyer", seat_ids: ["1"] }),
+        { status: 409, errorCode: "seat_unavailable" });
+    }
+    assert.equal(requests, 4);
+  });
+});
 
 test("InventoryClient reads INVENTORY_URL from environment and talks to mock server", async () => {
   await withMockUpstream(
