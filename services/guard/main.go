@@ -46,8 +46,13 @@ func main() {
 	defer redisClient.Close()
 	rateLimit := newFixedWindow(redisClient, limitPerSecond)
 
+	keys := newKeySet(mustEnv("KEYCLOAK_JWKS_URL"))
+	refreshCtx, stopRefresh := context.WithCancel(context.Background())
+	defer stopRefresh()
+	go keys.keepFresh(refreshCtx, 5*time.Minute, logger)
+
 	validator := &tokenValidator{
-		keys:     newKeySet(mustEnv("KEYCLOAK_JWKS_URL")),
+		keys:     keys,
 		issuer:   mustEnv("TOKEN_ISSUER"),
 		audience: mustEnv("TOKEN_AUDIENCE"),
 	}
@@ -110,6 +115,14 @@ func verifyHandler(logger *slog.Logger, validator *tokenValidator, rateLimit lim
 		}
 
 		user, err := validator.validate(token)
+		if errors.Is(err, errKeysUnavailable) {
+			// Keycloak could not be asked, so the token was never judged: tell the client to retry (ADR-012), not that its login is bad.
+			logger.Warn("request not verified", "reason", "keys_unavailable", "method", method, "uri", uri, "error", err.Error())
+			telemetry.record("keys_unavailable", started)
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
+			return
+		}
 		if err != nil {
 			reason := denyReason(err)
 			logger.Info("request denied", "reason", reason, "method", method, "uri", uri, "error", err.Error())

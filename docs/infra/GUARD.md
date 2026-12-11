@@ -52,6 +52,10 @@ Para um token ser aceito, todas as condições precisam valer:
 
 O Guard busca as chaves no Keycloak pela rede interna (`KEYCLOAK_JWKS_URL`) e as guarda em memória. A partir daí, cada token é conferido sem falar com o Keycloak. Ele só busca de novo quando chega um token assinado com uma chave que ainda não conhece, o que acontece na primeira requisição e quando o Keycloak troca de chave. Essa nova busca acontece no máximo a cada 30 segundos, para que tokens com IDs de chave inventados não sobrecarreguem o Keycloak.
 
+Além disso, o Guard atualiza as chaves sozinho a cada 5 minutos, para já conhecer uma chave nova do Keycloak antes de chegarem tokens assinados com ela. Se essa atualização falhar, ele continua com as chaves que já tem.
+
+Quando o Guard precisa buscar as chaves e o Keycloak não responde (fora do ar, erro ou resposta inválida), o token nem chega a ser julgado. Nesse caso a resposta é `503` com `Retry-After: 1`, e não `401`: o problema é da infraestrutura, não do login do comprador, a mesma regra da ADR-012. Isso também vale para os 30 segundos seguintes a uma busca que falhou. Um token com chave inventada, com o Keycloak no ar, continua recebendo `401`.
+
 | Variável | Valor no Compose |
 |---|---|
 | `KEYCLOAK_JWKS_URL` | `http://keycloak:8080/auth/realms/ticket-rush/protocol/openid-connect/certs` |
@@ -65,7 +69,7 @@ Sem qualquer uma delas, o Guard não sobe.
 | Rota | Quem chama | Resposta |
 |---|---|---|
 | `GET /health` | Healthcheck do Docker | `200 {"status":"ok"}` |
-| `/verify` | Traefik (forwardAuth) | `200` com `X-User-Id` e `X-User-Roles`; `401 {"error": ...}` |
+| `/verify` | Traefik (forwardAuth) | `200` com `X-User-Id` e `X-User-Roles`; `401 {"error": ...}`; `429` acima do limite da conta; `503` com `Retry-After: 1` quando as chaves do Keycloak não puderam ser buscadas |
 | `GET /metrics` | Prometheus | Métricas no formato do Prometheus: decisões por resultado e duração de cada decisão ([OBSERVABILIDADE.md](OBSERVABILIDADE.md#o-que-já-é-coletado)) |
 
 Cada decisão é registrada em log JSON, com o motivo:
@@ -75,7 +79,7 @@ Cada decisão é registrada em log JSON, com o motivo:
 {"level":"INFO","msg":"request denied","reason":"unknown_key","method":"GET","uri":"/api/whoami"}
 ```
 
-Motivos possíveis: `missing_token`, `malformed_token`, `bad_algorithm`, `bad_signature`, `unknown_key`, `wrong_issuer`, `wrong_audience`, `token_expired`, `invalid_token`. Os mesmos motivos são o rótulo `result` da métrica `guard_decisions_total`, com `allowed` para as liberadas.
+Motivos possíveis: `missing_token`, `malformed_token`, `bad_algorithm`, `bad_signature`, `unknown_key`, `wrong_issuer`, `wrong_audience`, `token_expired`, `invalid_token` e `keys_unavailable` (este com nível WARN, porque indica o Keycloak fora). Os mesmos motivos são o rótulo `result` da métrica `guard_decisions_total`, com `allowed` para as liberadas.
 
 Cada requisição ao `/verify` também vira um trecho de trace no Jaeger, dentro do trace que o Traefik abriu para a compra (o Traefik repassa o cabeçalho `traceparent`). Sem a variável `OTEL_EXPORTER_OTLP_ENDPOINT`, o tracing fica desligado.
 
