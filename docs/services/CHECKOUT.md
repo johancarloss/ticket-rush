@@ -65,6 +65,14 @@ No banco, cada mudança de estado executa um único `UPDATE checkout.orders SET 
 
 Pedidos em `RESERVED` cujo `hold_until` já venceu são projetados imediatamente como `CANCELLED` (`cancel_reason: "expired"`) nas leituras públicas (`resolveEffectiveStatus`), sem depender de timer ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)).
 
+## Outbox e emissão de ingressos
+
+O Checkout grava `CONFIRMED` e o evento [`TicketIssued`](../contracts/EVENTOS.md#ticketissued) na mesma transação PostgreSQL. A tabela `checkout.outbox` guarda uma linha por pedido, com identificador da mensagem, payload serializado e datas de criação e publicação. O evento usa o `trace_id` de um `traceparent` válido ou gera um novo contexto.
+
+O worker consulta os pendentes a cada `OUTBOX_POLL_INTERVAL_MS` (500 ms por padrão). Ele trava o lote com `FOR UPDATE SKIP LOCKED`, publica no stream `tickets.issued` com o campo `payload` e registra `published_at`. Se o Redis cair, os pendentes ficam no PostgreSQL e são reenviados quando ele volta. Uma queda entre o `XADD` e o commit pode repetir o evento. Os consumidores deduplicam pelo `order_id`.
+
+Após confirmar uma compra, execute `docker compose exec redis redis-cli XRANGE tickets.issued - +` para conferir a publicação.
+
 ## Clientes HTTP de saída
 
 Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts) e [`PaymentClient`](../../services/checkout/src/clients/payment.ts) encapsulam as chamadas síncronas da SAGA aos contratos [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml) e [`payment.openapi.yaml`](../contracts/payment.openapi.yaml), com timeout por requisição (`HTTP_CLIENT_TIMEOUT_MS`, padrão `5000` ms) e propagação de `Idempotency-Key` para cobranças e estornos. Ambos leem o endereço base de variáveis de ambiente (`INVENTORY_URL` e `PAYMENT_URL`), permitindo apontá-los para servidores mock nos testes automatizados.
@@ -79,7 +87,7 @@ Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts
 | `POST /api/orders` | `201` criando pedido em `RESERVED` (ou `200` com `Idempotent-Replayed: true`); `409` (`seat_unavailable` ou `idempotency_key_reused`); `422` (`seat_limit`, máximo de 4 assentos por comprador no evento) |
 | `POST /api/orders/{id}/pay` | `200` (`CONFIRMED`); `202` (`PAYING` em processamento ou `AWAITING_REFUND`); `402` (`payment_declined`, já com os assentos liberados); `403` (outro comprador); `409` (`order_expired`, `order_cancelled` ou `order_already_paid`) |
 | `GET /internal/evaluation/orders?event_id=` | `200 {"orders":[...]}` no formato de `EVALUATION.md` somente com `EVALUATION_MODE=true`; `404` fora dele |
-| `POST /internal/evaluation/reset` | `204` (`TRUNCATE` em `checkout.order_seats` e `checkout.orders`) somente com `EVALUATION_MODE=true`; `404` fora dele |
+| `POST /internal/evaluation/reset` | `204` (`TRUNCATE` em `checkout.outbox`, `checkout.order_seats` e `checkout.orders`) somente com `EVALUATION_MODE=true`; `404` fora dele |
 
 No Compose, o Traefik publica apenas `PathPrefix(/api/orders)` com o middleware `buyer-auth@file`. Nenhuma rota `/internal/...` ou `/health` tem label no Traefik (cenário S7 de [`TESTES.md`](../TESTES.md)).
 

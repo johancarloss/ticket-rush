@@ -7,6 +7,7 @@ import {
   toPublicOrderDto,
   type OrderRepository,
 } from "./orders-repository.js";
+import type { OutboxPublisher } from "./outbox.js";
 import { PaymentSagaService } from "./payment-saga-service.js";
 import { ReservationService } from "./reservation-service.js";
 
@@ -17,6 +18,7 @@ export interface AppDependencies {
   orderRepository?: OrderRepository;
   inventoryClient?: InventoryClient;
   paymentClient?: PaymentClient;
+  outboxPublisher?: OutboxPublisher;
   reservationService?: ReservationService;
   paymentSagaService?: PaymentSagaService;
   evaluationMode?: boolean;
@@ -243,6 +245,7 @@ async function handle(
       orderId: decodeURIComponent(orderPayMatch[1]),
       authenticatedUserId: auth,
       idempotencyKey,
+      traceparent: readHeader(request, "traceparent"),
       rawBody: bodyRes.value,
     });
 
@@ -358,6 +361,7 @@ export function createAppServer(deps: AppDependencies): Server {
           orderRepository: deps.orderRepository,
           inventoryClient: deps.inventoryClient,
           paymentClient: deps.paymentClient,
+          outboxPublisher: deps.outboxPublisher,
           logger: deps.logger,
           evaluationMode,
           holdTtlSeconds,
