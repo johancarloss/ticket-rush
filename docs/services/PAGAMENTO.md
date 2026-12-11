@@ -124,7 +124,7 @@ set -a; . ./.env; set +a
 docker compose up -d postgres
 docker run --rm --network ticket-rush_data -v "$PWD/services/payment:/src" -w /src \
   -e PAYMENT_TEST_DATABASE_URL="postgres://payment_svc:${PAYMENT_DB_PASSWORD}@postgres:5432/ticketrush" \
-  golang:1.27.4-alpine go test -v -run '^TestPG' ./...
+  golang:1.27.5-alpine go test -v -run '^TestPG' ./...
 ```
 
 Cada teste usa IDs próprios, então pode rodar num banco que já tem dados.
