@@ -141,6 +141,20 @@ export class SerializedMemoryOrderDb {
   }
 
   executeUnlocked(normalized, values) {
+    if (normalized.startsWith("SELECT status, count(*) AS count,")) {
+      const grouped = new Map();
+      for (const order of this.orders.values()) {
+        const group = grouped.get(order.status) ?? {
+          status: order.status, count: 0, oldest_age_seconds: 0,
+        };
+        group.count++;
+        group.oldest_age_seconds = Math.max(group.oldest_age_seconds, (Date.now() - order.updated_at) / 1000);
+        grouped.set(order.status, group);
+      }
+      const rows = [...grouped.values()];
+      return { rows, rowCount: rows.length };
+    }
+
     if (normalized.startsWith("SELECT pg_advisory_xact_lock")) {
       return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
     }

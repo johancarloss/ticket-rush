@@ -94,6 +94,7 @@ Cada cliente aplica o [Circuit Breaker do Checkout](../adr/0008-CIRCUIT-BREAKER.
 | Rota | Comportamento atual |
 |---|---|
 | `GET /health` | `200 {"status":"ok"}` (rede interna, usada pelo healthcheck do Docker) |
+| `GET /metrics` | `200` com métricas Prometheus (rede interna) |
 | `GET /api/orders` | `200 {"orders":[...]}` com os pedidos do comprador autenticado (`X-User-Id`), aplicando expiração sem timer; `401` sem cabeçalho |
 | `GET /api/orders/{id}` | `200` com o pedido; `403` se pertencer a outro comprador (fora de `EVALUATION_MODE`); `404` se não existir |
 | `POST /api/orders` | `201` criando pedido em `RESERVED` (ou `200` com `Idempotent-Replayed: true`); `409` (`seat_unavailable` ou `idempotency_key_reused`); `422` (`seat_limit`, máximo de 4 assentos por comprador no evento) |
@@ -101,7 +102,24 @@ Cada cliente aplica o [Circuit Breaker do Checkout](../adr/0008-CIRCUIT-BREAKER.
 | `GET /internal/evaluation/orders?event_id=` | `200 {"orders":[...]}` no formato de `EVALUATION.md` somente com `EVALUATION_MODE=true`; `404` fora dele |
 | `POST /internal/evaluation/reset` | `204` (`TRUNCATE` em `checkout.outbox`, `checkout.order_seats` e `checkout.orders`) somente com `EVALUATION_MODE=true`; `404` fora dele |
 
-No Compose, o Traefik publica apenas `PathPrefix(/api/orders)` com o middleware `buyer-auth@file`. Nenhuma rota `/internal/...` ou `/health` tem label no Traefik (cenário S7 de [`TESTES.md`](../TESTES.md)).
+No Compose, o Traefik publica apenas `PathPrefix(/api/orders)` com o middleware `buyer-auth@file`. As rotas `/internal/...`, `/health` e `/metrics` estão disponíveis na rede interna (cenário S7 de [`TESTES.md`](../TESTES.md)).
+
+## Observabilidade
+
+O Prometheus coleta `GET /metrics` na porta interna do Checkout, incluindo o slot `checkout-green` quando ativo. O Traefik expõe somente as rotas públicas de pedido.
+
+| Métrica | Uso |
+|---|---|
+| `checkout_http_requests_total` e `checkout_http_request_duration_seconds` | Volume e duração por padrão de rota, método e código HTTP |
+| `checkout_saga_step_duration_seconds` | Duração de reserva, renovação, cobrança, venda, liberação, consulta de cobrança, estorno e confirmação, por etapa e resultado |
+| `checkout_orders{status="AWAITING_REFUND"}` | Pedidos aguardando estorno. A métrica também inclui os demais estados persistidos |
+| `checkout_oldest_awaiting_refund_age_seconds` | Idade do pedido mais antigo aguardando estorno, ou zero com a fila vazia |
+
+Os indicadores de pedidos leem o mesmo banco em todas as réplicas. Use `max by (status) (checkout_orders)` para ver as contagens por estado e `max(checkout_oldest_awaiting_refund_age_seconds) > 600` para detectar espera superior a 10 minutos.
+
+O SDK OpenTelemetry é carregado antes do servidor. Ele continua o trace recebido pelo Checkout, propaga o contexto às chamadas de saída via `fetch` e grava o contexto da confirmação no `TicketIssued`. A recuperação inicia um trace por tentativa de pedido. `/health` e `/metrics` ficam fora do tracing. Sem `OTEL_EXPORTER_OTLP_ENDPOINT`, a exportação fica desligada.
+
+Para conferir no Compose, procure o job `checkout` em `http://127.0.0.1:8183/targets`. Faça uma compra pelo Traefik, procure o serviço `checkout` em `http://127.0.0.1:8184/` e confira os spans de Inventário, Pagamento e dos consumidores após a emissão.
 
 ## Deploy sem queda (Blue-Green e Canary)
 
@@ -121,8 +139,8 @@ Como todas as rotas públicas do Checkout compartilham o router único `traefik.
 | `RECOVERY_POLL_INTERVAL_MS` | Padrão `2000` | Intervalo do job de recuperação em milissegundos |
 | `RECOVERY_PAYING_AGE_SECONDS` | Padrão `10` ou duas vezes o timeout HTTP arredondado para cima, o que for maior | Idade mínima em `PAYING` para entrar no job |
 | `EVALUATION_MODE` | `${EVALUATION_MODE:-false}` | Habilita as rotas internas `/internal/evaluation/*` e regras do ADR-011 |
-| `OTEL_SERVICE_NAME` | `checkout` | Nome do serviço para instrumentação na issue #39 |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4318` | Coletor OTLP usado a partir da issue #39 |
+| `OTEL_SERVICE_NAME` | `checkout` | Nome do serviço nos traces |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4318` | Coletor OTLP HTTP para traces |
 
 ## Como testar
 

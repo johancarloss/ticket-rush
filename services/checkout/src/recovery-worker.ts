@@ -1,6 +1,7 @@
 import type { Logger } from "./logger.js";
 import type { OrderRepository } from "./orders-repository.js";
 import type { PaymentSagaService } from "./payment-saga-service.js";
+import { traceOperation } from "./trace-context.js";
 
 const PAGE_SIZE = 50;
 
@@ -61,7 +62,7 @@ export class RecoveryWorker {
             return;
           }
           try {
-            await this.saga.recoverOrder(orderId, status, cutoff);
+            await traceOperation("checkout recover order", () => this.saga.recoverOrder(orderId, status, cutoff));
           } catch (error) {
             this.logger.error("order recovery failed; will retry", {
               order_id: orderId,

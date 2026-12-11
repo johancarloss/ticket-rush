@@ -602,6 +602,24 @@ export class OrderRepository {
     return result.rows.map((row) => mapOrderRow(row, seatsMap.get(String(row.order_id)) ?? []));
   }
 
+  async readMetrics(): Promise<{
+    counts: Map<OrderStatus, number>;
+    oldestRefundAgeSeconds: number;
+  }> {
+    const { rows } = await this.db.query<{
+      status: OrderStatus;
+      count: string;
+      oldest_age_seconds: number;
+    }>(`SELECT status, count(*) AS count,
+              GREATEST(0, EXTRACT(EPOCH FROM (now() - min(updated_at))))::float8 AS oldest_age_seconds
+       FROM checkout.orders
+       GROUP BY status`);
+    return {
+      counts: new Map(rows.map((row) => [row.status, Number(row.count)])),
+      oldestRefundAgeSeconds: rows.find((row) => row.status === "AWAITING_REFUND")?.oldest_age_seconds ?? 0,
+    };
+  }
+
   async listRecoveryIds(
     status: "PAYING" | "AWAITING_REFUND",
     cutoff: Date,

@@ -2,6 +2,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { InventoryClient } from "./clients/inventory.js";
 import type { PaymentClient } from "./clients/payment.js";
 import type { Logger } from "./logger.js";
+import { createCheckoutMetrics } from "./metrics.js";
+import { nameHttpRoute } from "./trace-context.js";
 import {
   toEvaluationOrderDto,
   toPublicOrderDto,
@@ -29,7 +31,7 @@ type RouteResult = {
   status: number;
   route: string;
   headers?: Record<string, string>;
-  body?: Record<string, unknown>;
+  body?: Record<string, unknown> | string;
   userId?: string;
 };
 
@@ -81,7 +83,7 @@ function respond(response: ServerResponse, result: RouteResult): void {
     "content-type": "application/json; charset=utf-8",
     ...extraHeaders,
   });
-  response.end(JSON.stringify(result.body));
+  response.end(typeof result.body === "string" ? result.body : JSON.stringify(result.body));
 }
 
 function requireBuyerId(request: IncomingMessage, route: string): string | RouteResult {
@@ -107,11 +109,20 @@ async function handle(
   reservationService: ReservationService | undefined,
   paymentSagaService: PaymentSagaService | undefined,
   evaluationMode: boolean,
+  metrics: ReturnType<typeof createCheckoutMetrics>,
 ): Promise<RouteResult> {
   const { pathname } = url;
 
   if (request.method === "GET" && pathname === "/health") {
     return { status: 200, route: "/health", body: { status: "ok" } };
+  }
+  if (request.method === "GET" && pathname === "/metrics") {
+    return {
+      status: 200,
+      route: "/metrics",
+      headers: { "content-type": metrics.contentType },
+      body: await metrics.render(),
+    };
   }
 
   if (pathname === "/api/orders") {
@@ -340,6 +351,7 @@ async function handle(
 }
 
 export function createAppServer(deps: AppDependencies): Server {
+  const metrics = createCheckoutMetrics(deps.orderRepository);
   const evaluationMode = deps.evaluationMode ?? false;
   const holdTtlSeconds = deps.holdTtlSeconds ?? (evaluationMode ? 20 : 300);
   const reservationService =
@@ -370,8 +382,16 @@ export function createAppServer(deps: AppDependencies): Server {
 
   return createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
-    void handle(request, url, deps, reservationService, paymentSagaService, evaluationMode)
+    const started = performance.now();
+    const method = request.method ?? "UNKNOWN";
+    let route = "error";
+    response.once("finish", () => {
+      metrics.observeRequest(route, method, response.statusCode, (performance.now() - started) / 1000);
+    });
+    void handle(request, url, deps, reservationService, paymentSagaService, evaluationMode, metrics)
       .then((result) => {
+        route = result.route;
+        nameHttpRoute(method, route);
         const logFields: Record<string, unknown> = {
           method: request.method ?? "UNKNOWN",
           route: result.route,

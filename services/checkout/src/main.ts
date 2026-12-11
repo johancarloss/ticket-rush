@@ -10,6 +10,7 @@ import { OrderRepository } from "./orders-repository.js";
 import { OutboxPublisher } from "./outbox.js";
 import { PaymentSagaService } from "./payment-saga-service.js";
 import { RecoveryWorker } from "./recovery-worker.js";
+import { shutdownTracing } from "./tracing.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -103,7 +104,7 @@ async function start(): Promise<void> {
   } catch (error) {
     logger.error("checkout startup failed", { error: errorMessage(error) });
     redis.disconnect();
-    const closeResult = await Promise.allSettled([pool.end()]);
+    const closeResult = await Promise.allSettled([pool.end(), shutdownTracing()]);
     for (const result of closeResult) {
       if (result.status === "rejected") {
         logger.error("startup cleanup failed", { error: errorMessage(result.reason) });
@@ -144,6 +145,7 @@ async function start(): Promise<void> {
         const closeRedis =
           redis.status === "ready" ? redis.quit() : Promise.resolve(redis.disconnect());
         await Promise.all([pool.end(), closeRedis]);
+        await shutdownTracing();
         logger.info("checkout stopped");
       } catch (error) {
         logger.error("checkout shutdown failed", { error: errorMessage(error) });

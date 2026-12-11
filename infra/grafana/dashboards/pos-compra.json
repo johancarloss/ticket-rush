@@ -353,7 +353,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Os pedidos por estado (`RESERVED`, `PAYING`, `CONFIRMED`, `CANCELLED`, `AWAITING_REFUND`) e o alerta de pedido aguardando estorno há mais de 10 minutos (ADR-001) dependem das métricas do Checkout (#39), que ainda não existe."
+        "content": "No Prometheus, use `max by (status) (checkout_orders)` para pedidos por estado e `max(checkout_oldest_awaiting_refund_age_seconds) > 600` para pedidos aguardando estorno há mais de 10 minutos (ADR-001)."
       }
     }
   ]

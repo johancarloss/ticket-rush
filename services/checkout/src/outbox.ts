@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Logger } from "./logger.js";
+import { activeTraceparent } from "./trace-context.js";
 import type { OrderRecord, Queryable, TransactionalQueryable } from "./orders-repository.js";
 
 export const TICKETS_ISSUED_STREAM = "tickets.issued";
@@ -101,7 +102,10 @@ export function buildTicketIssuedEvent(
   } = {},
 ): TicketIssuedEvent {
   const occurredAt = options.occurredAt ?? new Date();
-  const { traceId, traceparent } = resolveTraceContext(options.traceparent);
+  const active = activeTraceparent();
+  const { traceId, traceparent } = active
+    ? { traceId: active.split("-")[1], traceparent: active }
+    : resolveTraceContext(options.traceparent);
   const buyerEmail =
     order.buyerEmail && order.buyerEmail.trim().length > 0
       ? order.buyerEmail.trim()
