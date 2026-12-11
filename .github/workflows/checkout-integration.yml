@@ -1,0 +1,46 @@
+name: Checkout integration
+
+on:
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - .github/workflows/checkout-integration.yml
+      - compose.yaml
+      - infra/keycloak/**
+      - infra/postgres/**
+      - infra/traefik/**
+      - scripts/checkout/**
+      - services/checkout/**
+      - services/guard/**
+      - services/inventory/**
+      - services/notification/**
+      - services/payment/**
+      - services/stats/**
+
+permissions:
+  contents: read
+
+jobs:
+  purchase:
+    name: Purchase through Traefik
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      EVALUATION_MODE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: services/checkout/package.json
+      - name: Start isolated Compose
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait --wait-timeout 240 traefik keycloak guard inventory checkout payment notification stats mailpit jaeger
+      - name: Verify purchase, decline and seat limit
+        run: node --env-file=.env scripts/checkout/purchase-e2e.mjs
+      - name: Show service logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
+      - name: Stop the test Compose
+        if: always()
+        run: docker compose down --volumes
