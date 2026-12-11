@@ -137,6 +137,7 @@ Como todas as rotas públicas do Checkout compartilham o router único `traefik.
 |---|---|---|
 | `PORT` | `8080` | Porta HTTP interna do container |
 | `DATABASE_URL` | `checkout_svc` + `CHECKOUT_DB_PASSWORD` | Conexão ao PostgreSQL restrita ao schema `checkout` |
+| `DATABASE_POOL_MAX` | `CHECKOUT_DB_POOL_MAX` (`10`) | Conexões com o Postgres por réplica, de 1 a 100 |
 | `REDIS_URL` | `CHECKOUT_REDIS_URL` (`redis://redis:6379`) | Conexão ao Redis interno |
 | `INVENTORY_URL` | `CHECKOUT_INVENTORY_URL` (`http://inventory:8080`) | Endereço base do Inventário (substituível por mock nos testes) |
 | `PAYMENT_URL` | `CHECKOUT_PAYMENT_URL` (`http://payment:8080`) | Endereço base do Pagamento (substituível por mock nos testes) |
@@ -178,3 +179,23 @@ TOKEN=$(curl -s \
 
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8180/api/orders
 ```
+
+## Réplicas
+
+O Compose roda `CHECKOUT_REPLICAS` cópias (padrão 3) atrás do Traefik, e o slot `checkout-green` sobe com o mesmo número durante um deploy, para a troca de 100% não diminuir a capacidade. O Prometheus enxerga cada cópia como um alvo separado.
+
+Várias cópias não processam o mesmo pedido duas vezes: o publicador do outbox usa `FOR UPDATE SKIP LOCKED`, a recuperação pega `pg_try_advisory_lock` por pedido e pula o que outra cópia já trava, e a cota por comprador usa `pg_advisory_xact_lock`.
+
+**Por que mais cópias e não um pool maior.** Rajada de 600 leituras de pedidos ao mesmo tempo, sem tráfego da demo, média de 4 rodadas (#138):
+
+| Configuração | Conexões com o banco | Tempo médio no servidor | Só esperando conexão |
+|---|---|---|---|
+| 1 cópia, pool 10 | 10 | 231 ms | 219 ms |
+| 1 cópia, pool 40 | 40 | 177 ms | 140 ms |
+| 3 cópias, pool 10 | 30 | 99 ms | 78 ms |
+
+O Postgres ficou em torno de meia CPU nas três. Aumentar o pool tirou pouco, porque a fila só mudou de lugar: a cópia única tem um event loop do Node, que passou a ser o limite. Três cópias são três event loops em núcleos diferentes.
+
+**Limite de conexões.** O Postgres aceita 100 conexões. Com 3 cópias de 10, o Checkout usa até 30, e 60 durante um deploy com o slot verde ligado; o Keycloak usa cerca de 17 e os demais serviços poucas. Subir `CHECKOUT_REPLICAS` ou `CHECKOUT_DB_POOL_MAX` pede conferir essa soma.
+
+**PgBouncer.** Só passa a valer quando a soma das conexões chegar perto do limite. No modo por transação, que é o que economiza conexões, ele é incompatível com a trava `pg_try_advisory_lock` da recuperação, que é por sessão e precisa da mesma conexão do início ao fim; seria preciso trocar a trava por uma de transação ou usar o modo por sessão, que não economiza nada.

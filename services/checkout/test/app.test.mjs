@@ -152,3 +152,12 @@ test("loadConfig reads environment variables and validates upstream URLs", () =>
     /INVENTORY_URL/,
   );
 });
+
+test("loadConfig sizes the Postgres pool from DATABASE_POOL_MAX, 10 by default", () => {
+  const base = { DATABASE_URL: "postgres://x" };
+  assert.equal(loadConfig(base).databasePoolMax, 10);
+  assert.equal(loadConfig({ ...base, DATABASE_POOL_MAX: "25" }).databasePoolMax, 25);
+  for (const bad of ["0", "101", "abc", "2.5"]) {
+    assert.throws(() => loadConfig({ ...base, DATABASE_POOL_MAX: bad }), /DATABASE_POOL_MAX/);
+  }
+});

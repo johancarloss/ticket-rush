@@ -1,6 +1,7 @@
 export interface CheckoutConfig {
   port: number;
   databaseUrl: string;
+  databasePoolMax: number;
   redisUrl: string;
   inventoryUrl: string;
   paymentUrl: string;
@@ -67,9 +68,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     throw new Error("RECOVERY_PAYING_AGE_SECONDS must be an integer between 1 and 3600");
   }
 
+  // Each replica opens up to this many connections; the sum over all services must stay under Postgres max_connections.
+  const databasePoolMax = Number(env.DATABASE_POOL_MAX ?? "10");
+  if (!Number.isInteger(databasePoolMax) || databasePoolMax < 1 || databasePoolMax > 100) {
+    throw new Error("DATABASE_POOL_MAX must be an integer between 1 and 100");
+  }
   return {
     port: readPort(env.PORT),
     databaseUrl,
+    databasePoolMax,
     redisUrl: (env.REDIS_URL ?? "redis://redis:6379").trim(),
     inventoryUrl: readBaseUrl("INVENTORY_URL", env.INVENTORY_URL, "http://inventory:8080"),
     paymentUrl: readBaseUrl("PAYMENT_URL", env.PAYMENT_URL, "http://payment:8080"),

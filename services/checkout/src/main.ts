@@ -29,7 +29,7 @@ async function start(): Promise<void> {
   const logger = createLogger();
   const config = loadConfig();
 
-  const pool = createPool({ connectionString: config.databaseUrl });
+  const pool = createPool({ connectionString: config.databaseUrl, max: config.databasePoolMax });
   const redis = new Redis(config.redisUrl, {
     lazyConnect: true,
     connectTimeout: 5000,
