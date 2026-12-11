@@ -1,36 +1,91 @@
 # Checkout
 
-O Checkout é o serviço TypeScript que orquestra a compra de ingressos via SAGA híbrida ([ADR-001](../adr/0001-SAGA-HIBRIDA.md)) e responde como dono dos pedidos e do limite de 4 assentos por comprador por evento ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)). Este primeiro esqueleto entrega o processo HTTP atrás do Guard, a conectividade com PostgreSQL e Redis, a execução de migrações no schema isolado `checkout` e os clientes HTTP configuráveis do Inventário e do Pagamento; as tabelas de negócio e os passos da SAGA entram nas issues seguintes (#33 a #38).
+O Checkout é o serviço TypeScript que orquestra a compra de ingressos via SAGA híbrida ([ADR-001](../adr/0001-SAGA-HIBRIDA.md)) e responde como dono dos pedidos e do limite de 4 assentos por comprador por evento ([ADR-002](../adr/0002-TRAEFIK-GUARD.md)).
 
 Código em [`services/checkout/`](../../services/checkout/) e contrato em [`checkout.openapi.yaml`](../contracts/checkout.openapi.yaml).
 
 ## Inicialização e dependências
 
-Antes de abrir a porta HTTP (`PORT`, padrão `8080`), o processo valida `SELECT 1` no PostgreSQL, conecta e executa `PING` no Redis e aplica as migrações pendentes com `node-pg-migrate`. Ao receber `SIGTERM` ou `SIGINT`, para de aceitar conexões novas, aguarda as requisições em andamento terminarem e encerra o pool do Postgres e a conexão do Redis.
+Antes de abrir a porta HTTP (`PORT`, padrão `8080`), o processo valida `SELECT 1` no PostgreSQL, inicia a conexão com o Redis (`enableOfflineQueue: false`, para não bloquear compras caso o Redis caia) e aplica as migrações pendentes com `node-pg-migrate`. Ao receber `SIGTERM` ou `SIGINT`, para de aceitar conexões novas, aguarda as requisições em andamento terminarem e encerra o pool do Postgres e a conexão do Redis.
 
-O serviço conecta ao banco exclusivamente como `checkout_svc` (`CHECKOUT_DB_PASSWORD`), cujo `search_path` já aponta para o schema `checkout` ([POSTGRES.md](../infra/POSTGRES.md), ADR-005). O `node-pg-migrate` grava o histórico em `checkout.pgmigrations` com `schema: "checkout"`, `migrationsSchema: "checkout"`, criação de schema desativada e `advisoryLockMode: "wait"`, permitindo que múltiplas réplicas (ou o slot verde durante um deploy) subam ao mesmo tempo sem corrida.
+O serviço conecta ao banco exclusivamente como `checkout_svc` (`CHECKOUT_DB_PASSWORD`), cujo `search_path` já aponta para o schema `checkout` ([POSTGRES.md](../infra/POSTGRES.md), ADR-005). O `node-pg-migrate` grava o histórico em `checkout.pgmigrations` com `schema: "checkout"`, `migrationsSchema: "checkout"`, criação de schema desativada e `advisoryLockMode: "wait"`.
+
+## Modelo de dados (`checkout`)
+
+Criado pela migração [`1733900000000_create-orders-and-seats.js`](../../services/checkout/migrations/1733900000000_create-orders-and-seats.js):
+
+### Tabela `checkout.orders`
+
+| Coluna | Tipo | Regras e finalidade |
+|---|---|---|
+| `order_id` | `BIGSERIAL PRIMARY KEY` | Identificador único do pedido (exposto como string na API HTTP e nos eventos) |
+| `event_id` | `TEXT NOT NULL` | ID do evento no Inventário |
+| `event_name` | `TEXT` | Nome do evento (para emissão posterior do `TicketIssued`) |
+| `user_id` | `TEXT NOT NULL` | ID do comprador dono do pedido (`X-User-Id`, ou `user_id` do corpo em `EVALUATION_MODE=true`) |
+| `buyer_email` | `TEXT` | E-mail do comprador preservado no pedido para uso na outbox e no job de recuperação |
+| `idempotency_key` | `TEXT NOT NULL` | Chave `Idempotency-Key` da reserva; `UNIQUE (user_id, idempotency_key)` (ADR-011) |
+| `request_fingerprint` | `TEXT NOT NULL` | Resumo canônico do corpo da reserva para detectar reuso indevido da mesma chave |
+| `pay_idempotency_key` | `TEXT` | Chave `Idempotency-Key` gravada na transição `RESERVED → PAYING` |
+| `payment_charge_id` | `TEXT` | UUID da cobrança aprovada no Pagamento (usada para auditoria e estornos) |
+| `status` | `TEXT NOT NULL` | `RESERVED`, `PAYING`, `CONFIRMED`, `CANCELLED` ou `AWAITING_REFUND` (`CHECK`) |
+| `cancel_reason` | `TEXT` | Obrigatório quando `status = 'CANCELLED'` e `NULL` nos demais (`CHECK`): `payment_declined`, `expired`, `seat_unavailable`, `seat_limit` ou `sale_failed` |
+| `held` | `BOOLEAN NOT NULL` | `true` somente quando o Inventário chegou a segurar os assentos (`EVALUATION.md`) |
+| `total_cents` | `BIGINT NOT NULL` | Valor total do pedido em centavos (`>= 0`) |
+| `currency` | `TEXT NOT NULL` | Fixo em `BRL` |
+| `hold_until` | `TIMESTAMPTZ` | Prazo de expiração da reserva (`expires_at` na API) |
+| `created_at`, `updated_at` | `TIMESTAMPTZ NOT NULL` | Datas de criação e da última transição de estado |
+
+Índices: `orders_user_event_idx (user_id, event_id, created_at DESC)` para listagem do comprador e contagem do limite de 4 assentos, `orders_event_idx (event_id, order_id)` para a rota interna do kit de avaliação e o índice parcial `orders_recovery_idx (status, updated_at) WHERE status IN ('PAYING', 'AWAITING_REFUND')` para o job de recuperação (#37).
+
+### Tabela `checkout.order_seats`
+
+| Coluna | Tipo | Regras e finalidade |
+|---|---|---|
+| `order_id` | `BIGINT NOT NULL` | FK para `checkout.orders (order_id) ON DELETE CASCADE` |
+| `seat_id` | `TEXT NOT NULL` | ID do assento no Inventário (`PRIMARY KEY (order_id, seat_id)`) |
+| `position` | `SMALLINT NOT NULL` | Ordem original dos assentos no pedido (`UNIQUE (order_id, position)`) |
+| `price_cents` | `BIGINT NOT NULL` | Preço unitário do assento devolvido pelo Inventário no hold |
+
+## Máquina de estados (ADR-001)
+
+A lógica de transições fica isolada do HTTP em [`src/state-machine.ts`](../../services/checkout/src/state-machine.ts) e a persistência condicional em [`src/orders-repository.ts`](../../services/checkout/src/orders-repository.ts):
+
+| Origem (`from`) | Destino (`to`) | `cancel_reason` permitido | Condição adicional |
+|---|---|---|---|
+| `RESERVED` | `PAYING` | `NULL` | `hold_until IS NULL OR hold_until > now` |
+| `RESERVED` | `CANCELLED` | `expired`, `seat_unavailable`, `seat_limit` | — |
+| `PAYING` | `CONFIRMED` | `NULL` | — |
+| `PAYING` | `CANCELLED` | `payment_declined`, `expired` | — |
+| `PAYING` | `AWAITING_REFUND` | `NULL` | — |
+| `AWAITING_REFUND` | `CANCELLED` | `sale_failed` | — |
+
+Todas as outras 19 combinações entre os 5 estados (incluindo auto-transições como `PAYING → PAYING` e saídas de `CONFIRMED` ou `CANCELLED`) são recusadas por `validateTransition()` com `InvalidOrderTransitionError`.
+
+No banco, cada mudança de estado executa um único `UPDATE checkout.orders SET status = $3, ... WHERE order_id = $1 AND status = $2 AND (...)`: se dois pedidos de pagamento chegarem ao mesmo tempo para um pedido em `RESERVED`, o bloqueio de linha do PostgreSQL garante que exatamente um passe para `PAYING` (`applied: true`) e o segundo receba `applied: false` (`reason: "status_changed"`).
+
+Pedidos em `RESERVED` cujo `hold_until` já venceu são projetados imediatamente como `CANCELLED` (`cancel_reason: "expired"`) nas leituras públicas (`resolveEffectiveStatus`), sem depender de timer ([ADR-004](../adr/0004-CONTROLE-DO-HOLD.md)).
 
 ## Clientes HTTP de saída
 
-Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts) e [`PaymentClient`](../../services/checkout/src/clients/payment.ts) encapsulam as chamadas síncronas da SAGA aos contratos [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml) e [`payment.openapi.yaml`](../contracts/payment.openapi.yaml), com timeout por requisição (`HTTP_CLIENT_TIMEOUT_MS`, padrão `5000` ms) e propagação de `Idempotency-Key` para cobranças e estornos. Ambos leem o endereço base de variáveis de ambiente (`INVENTORY_URL` e `PAYMENT_URL`), permitindo apontá-los para servidores mock nos testes automatizados sem alterar código.
+Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts) e [`PaymentClient`](../../services/checkout/src/clients/payment.ts) encapsulam as chamadas síncronas da SAGA aos contratos [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml) e [`payment.openapi.yaml`](../contracts/payment.openapi.yaml), com timeout por requisição (`HTTP_CLIENT_TIMEOUT_MS`, padrão `5000` ms) e propagação de `Idempotency-Key` para cobranças e estornos. Ambos leem o endereço base de variáveis de ambiente (`INVENTORY_URL` e `PAYMENT_URL`), permitindo apontá-los para servidores mock nos testes automatizados.
 
 ## Rotas
 
-| Rota | Resposta neste esqueleto |
+| Rota | Comportamento atual |
 |---|---|
 | `GET /health` | `200 {"status":"ok"}` (rede interna, usada pelo healthcheck do Docker) |
-| `GET /api/orders` | `200 {"orders":[]}` para comprador autenticado (`X-User-Id`); `401` sem cabeçalho |
-| `GET /api/orders/{id}` | `404 order_not_found` até a criação das tabelas (#33) |
+| `GET /api/orders` | `200 {"orders":[...]}` com os pedidos do comprador autenticado (`X-User-Id`), aplicando expiração sem timer; `401` sem cabeçalho |
+| `GET /api/orders/{id}` | `200` com o pedido; `403` se pertencer a outro comprador (fora de `EVALUATION_MODE`); `404` se não existir |
 | `POST /api/orders` | `501 not_implemented` até a issue #34 |
 | `POST /api/orders/{id}/pay` | `501 not_implemented` até a issue #35 |
-| `GET /internal/evaluation/orders?event_id=` | `200 {"orders":[]}` somente com `EVALUATION_MODE=true`; `404` fora dele |
-| `POST /internal/evaluation/reset` | `204` somente com `EVALUATION_MODE=true`; `404` fora dele |
+| `GET /internal/evaluation/orders?event_id=` | `200 {"orders":[...]}` no formato de `EVALUATION.md` somente com `EVALUATION_MODE=true`; `404` fora dele |
+| `POST /internal/evaluation/reset` | `204` (`TRUNCATE` em `checkout.order_seats` e `checkout.orders`) somente com `EVALUATION_MODE=true`; `404` fora dele |
 
-No Compose, o Traefik publica apenas `PathPrefix(/api/orders)` com o middleware `buyer-auth@file`: o comprador sem token válido recebe `401` do Guard antes de chegar ao Checkout, e requisições válidas chegam com `X-User-Id` e `X-User-Roles` já conferidos. Nenhuma rota `/internal/...` ou `/health` tem label no Traefik (cenário S7 de [`TESTES.md`](../TESTES.md)).
+No Compose, o Traefik publica apenas `PathPrefix(/api/orders)` com o middleware `buyer-auth@file`. Nenhuma rota `/internal/...` ou `/health` tem label no Traefik (cenário S7 de [`TESTES.md`](../TESTES.md)).
 
 ## Deploy sem queda (Blue-Green e Canary)
 
-Como todas as rotas públicas do Checkout compartilham o router único `traefik.http.routers.checkout`, o `compose.yaml` já inclui o segundo slot `checkout-green` no perfil `deploy`, compatível com `scripts/deploy.sh checkout canary <percent>|switch|finish|rollback|status` ([DEPLOY.md](../infra/DEPLOY.md), ADR-009).
+Como todas as rotas públicas do Checkout compartilham o router único `traefik.http.routers.checkout`, o `compose.yaml` inclui o segundo slot `checkout-green` no perfil `deploy`, compatível com `scripts/deploy.sh checkout canary <percent>|switch|finish|rollback|status` ([DEPLOY.md](../infra/DEPLOY.md), ADR-009).
 
 ## Variáveis de ambiente
 
@@ -48,7 +103,7 @@ Como todas as rotas públicas do Checkout compartilham o router único `traefik.
 
 ## Como testar
 
-Testes unitários e de clientes HTTP com mocks locais (sem precisar do Compose):
+Testes unitários da máquina de estados, concorrência e clientes HTTP (sem precisar do Compose), e integração contra PostgreSQL real quando `DATABASE_URL` está definida:
 
 ```bash
 cd services/checkout
@@ -66,7 +121,7 @@ docker compose ps checkout
 # Sem token: 401 pelo Guard
 curl -i http://localhost:8180/api/orders
 
-# Com token do buyer1: 200 {"orders":[]}, registrando o X-User-Id nos logs JSON do Checkout
+# Com token do buyer1: 200 {"orders":[]}
 set -a; . ./.env; set +a
 TOKEN=$(curl -s \
   -d grant_type=password -d client_id=ticket-rush-web \
@@ -75,5 +130,4 @@ TOKEN=$(curl -s \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8180/api/orders
-docker compose logs --tail=5 checkout
 ```
