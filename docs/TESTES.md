@@ -10,7 +10,7 @@ O que vamos testar no Ticket Rush, como, com qual métrica e qual resultado cont
 |---|---|---|
 | `carga` | Rampa até 120 compras/s por cerca de 6,5 min (perfil `padrao`) | 1, e os números de vazão e p95 |
 | `pico` | De 10 para 300 compras/s em 5 s | 5 (degradação controlada com 429/503, e não 5xx) |
-| `corrida` | 500 clientes disputando os 50 assentos do E4 | 1 (nenhum assento duas vezes; os 50 vendidos) |
+| `corrida` | 5.000 clientes disputando os 50 assentos do E4 | 1 (nenhum assento duas vezes; os 50 vendidos) |
 | `idempotencia` | Cada reserva e cada pagamento enviados 5 vezes em paralelo | Uma reserva e uma cobrança por compra (ADR-001) |
 | `expiracao` | 400 reservas nunca pagas, com reserva de 20 s | 2 (assentos liberados sem job, ADR-004) |
 | `compensacao` | 400 pagamentos recusados | 2 (compensação da SAGA, nenhuma cobrança) |
@@ -20,6 +20,21 @@ As sete invariantes do kit, conferidas no estado final do sistema: nenhum assent
 **Meta:** zero invariantes violadas nos seis cenários, no perfil `padrao`. A ordem das rodadas: perfil `leve` assim que a compra ponta a ponta existir (#53), depois `padrao`, e o teste de caos derrubando o `checkout` no meio da carga.
 
 **O que a nossa regra muda nos números:** o limite de 4 assentos por comprador (ADR-002) recusa com `422` parte das compras da massa de carga (1.395 combinações de usuário e evento passam de 4 assentos). O adaptador conta essas recusas como conflito, e não como erro; elas aparecem como menos vendas que um grupo sem a regra, e o relatório explica.
+
+### Rodada final (11/12/2026)
+
+Perfil `leve` (o kit multiplica as taxas por 0,2), das 07:22 às 07:34 (horário de Brasília), com o Checkout de `develop`. Números do `comparativo.csv` que o kit gera em `kit-avaliacao/kit/resultados/`, ao lado do servidor de referência do professor na mesma rodada.
+
+| Cenário | Invariantes | Violações | Pedidos/s | Fluxo de compra p95 (referência) | Reservas | Conflitos | Pagamentos aprovados / recusados | Assentos vendidos | Duração |
+|---|---|---|---|---|---|---|---|---|---|
+| `carga` | 25 de 25 | 0 | 29,4 | 96 ms (123 ms) | 3.501 | 3.203 | 3.276 / 225 | 5.810 | 393 s |
+| `pico` | 25 de 25 | 0 | 55,9 | 705 ms (130 ms) | 2.567 | 1.687 | 2.406 / 161 | 4.346 | 137 s |
+| `corrida` | 10 de 10 | 0 | 192,5 | 1.262 ms (96 ms) | 42 | 4.958 | 42 / 0 | 50 de 50 | 26 s |
+| `idempotencia` | 14 de 14 | 0 | 127,8 | não medido | 400 | 0 | 400 / 0 | 400 | 47 s |
+| `expiracao` | 12 de 12 | 0 | 10,7 | não medido | 400 | 0 | 0 / 0 | 0 (todos liberados) | 38 s |
+| `compensacao` | 13 de 13 | 0 | 49,9 | não medido | 400 | 0 | 0 / 400 | 0 (todos liberados) | 16 s |
+
+Nenhuma invariante violada e taxa de erro zero nos seis cenários. Na `corrida`, os 50 assentos foram vendidos e 42 compradores viram a confirmação dentro do tempo do kit; a referência fica no mesmo padrão (50 vendidos, 43 confirmados). O fluxo de compra é mais lento que o da referência no `pico` e na `corrida`, onde muitos pedidos chegam juntos: o Checkout roda numa cópia só, com 10 conexões ao banco ([#138](https://github.com/johancarloss/ticket-rush/issues/138), [#142](https://github.com/johancarloss/ticket-rush/issues/142)). Nenhum pedido foi recusado pelo controle de admissão do Traefik nesse perfil. A rodada no perfil `padrao` continua pendente.
 
 Os cenários das próximas seções continuam valendo como complemento: medem o que o kit não mede (queda do Pagamento com estornos pendentes, Redis fora, rate limit por conta, custo do Guard no Jaeger, segurança).
 
@@ -195,4 +210,5 @@ O que planejamos, o que mudou e por quê, por parte do sistema. Os aprendizados 
 | 10/12/2026 | Prévia do R7 no Inventário: `docker compose stop redis` e leitura do mapa | Passou | 500 assentos com `200` direto do Postgres, contados como `error` em `inventory_seat_map_cache_total`; com o Redis de volta, `hit` de novo sem reiniciar o serviço. O Inventário também subiu com o Redis parado. O R7 completo, com o C2 rodando, depende do Checkout |
 | 10/12/2026 | Tempo do hold do kit em mais de uma réplica | Passou | Uma réplica que não recebeu a carga segura o assento por 20 s (o valor do kit), e não pelos 300 s do padrão |
 | 11/12/2026 | Compra ponta a ponta (#53) no Compose do GitHub Actions | Passou | Pedido confirmado, quatro assentos vendidos, e-mail recebido, estatísticas atualizadas, pagamento recusado com assento liberado e quinto assento rejeitado. [Execução do CI](https://github.com/johancarloss/ticket-rush/actions/runs/48725117296) |
+| 11/12/2026 | Rodada final do kit de avaliação, seis cenários, perfil `leve` | Passou | 0 invariantes violadas e taxa de erro zero nos seis; fluxo de compra p95 de 96 ms na carga, 705 ms no pico e 1.262 ms na corrida ([rodada final](#rodada-final-11122026)) |
 | 11/12/2026 | R1 (#55) no Compose do GitHub Actions, com 2.000 compradores de avaliação e 500 assentos | Passou | 32 compradores ativos ao disparar o kill. O pedido já cobrado confirmou em 11,426 s. Todos chegaram ao estado final em 21,226 s: 498 confirmados e 1.503 cancelados (incluindo o pedido de controle na contagem total). Zero pedidos pendentes, cobranças duplicadas ou assentos com dois donos. [Execução do CI](https://github.com/johancarloss/ticket-rush/actions/runs/48725945904) |
