@@ -1,3 +1,5 @@
+import type { CircuitBreaker } from "./circuit-breaker.js";
+
 export class UpstreamHttpError extends Error {
   readonly service: string;
   readonly status: number;
@@ -19,11 +21,19 @@ export interface JsonRequestOptions {
   method: "GET" | "POST" | "PUT";
   url: string;
   timeoutMs: number;
+  breaker: CircuitBreaker;
   headers?: Record<string, string>;
   body?: unknown;
 }
 
-export async function requestJson<T>(options: JsonRequestOptions): Promise<T> {
+export function requestJson<T>(options: JsonRequestOptions): Promise<T> {
+  return options.breaker.execute(
+    () => fetchJson<T>(options),
+    (error) => !(error instanceof UpstreamHttpError) || error.status >= 500,
+  );
+}
+
+async function fetchJson<T>(options: JsonRequestOptions): Promise<T> {
   const headers: Record<string, string> = {
     accept: "application/json",
     ...options.headers,

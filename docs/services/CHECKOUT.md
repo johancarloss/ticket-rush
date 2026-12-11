@@ -87,6 +87,8 @@ Para testar no Compose, interrompa o Checkout durante um pagamento com `docker k
 
 Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts) e [`PaymentClient`](../../services/checkout/src/clients/payment.ts) encapsulam as chamadas síncronas da SAGA aos contratos [`inventory.openapi.yaml`](../contracts/inventory.openapi.yaml) e [`payment.openapi.yaml`](../contracts/payment.openapi.yaml), com timeout por requisição (`HTTP_CLIENT_TIMEOUT_MS`, padrão `5000` ms) e propagação de `Idempotency-Key` para cobranças e estornos. Ambos leem o endereço base de variáveis de ambiente (`INVENTORY_URL` e `PAYMENT_URL`), permitindo apontá-los para servidores mock nos testes automatizados.
 
+Cada cliente aplica o [Circuit Breaker do Checkout](../adr/0008-CIRCUIT-BREAKER.md) a todas as chamadas ao seu destino. O circuito abre após três falhas de transporte, timeout ou HTTP 5xx consecutivas e permite uma chamada de teste após 5 s. A SAGA preserva pedidos em `PAYING` quando o circuito impede continuar um pagamento.
+
 ## Rotas
 
 | Rota | Comportamento atual |

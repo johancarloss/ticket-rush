@@ -1,4 +1,5 @@
 import { readBaseUrl } from "../config.js";
+import { CircuitBreaker } from "./circuit-breaker.js";
 import { requestJson } from "./http.js";
 
 export interface InventoryEvent {
@@ -47,6 +48,7 @@ export interface InventoryClientOptions {
 export class InventoryClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
+  private readonly breaker = new CircuitBreaker("inventory");
 
   constructor(options: InventoryClientOptions = {}) {
     this.baseUrl = readBaseUrl("INVENTORY_URL", options.baseUrl ?? process.env.INVENTORY_URL, "http://inventory:8080");
@@ -59,6 +61,7 @@ export class InventoryClient {
       method: "GET",
       url: `${this.baseUrl}/api/events/${encodeURIComponent(eventId)}`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
     });
   }
@@ -69,6 +72,7 @@ export class InventoryClient {
       method: "POST",
       url: `${this.baseUrl}/internal/holds`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
       body: payload,
     });
@@ -80,6 +84,7 @@ export class InventoryClient {
       method: "POST",
       url: `${this.baseUrl}/internal/holds/renew`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
       body: payload,
     });
@@ -91,6 +96,7 @@ export class InventoryClient {
       method: "POST",
       url: `${this.baseUrl}/internal/holds/sell`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
       body: payload,
     });
@@ -102,6 +108,7 @@ export class InventoryClient {
       method: "POST",
       url: `${this.baseUrl}/internal/holds/release`,
       timeoutMs: this.timeoutMs,
+      breaker: this.breaker,
       headers,
       body: payload,
     });
