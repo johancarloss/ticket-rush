@@ -7,6 +7,7 @@ import {
   toPublicOrderDto,
   type OrderRepository,
 } from "./orders-repository.js";
+import { PaymentSagaService } from "./payment-saga-service.js";
 import { ReservationService } from "./reservation-service.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -17,6 +18,7 @@ export interface AppDependencies {
   inventoryClient?: InventoryClient;
   paymentClient?: PaymentClient;
   reservationService?: ReservationService;
+  paymentSagaService?: PaymentSagaService;
   evaluationMode?: boolean;
   holdTtlSeconds?: number;
 }
@@ -101,6 +103,7 @@ async function handle(
   url: URL,
   deps: AppDependencies,
   reservationService: ReservationService | undefined,
+  paymentSagaService: PaymentSagaService | undefined,
   evaluationMode: boolean,
 ): Promise<RouteResult> {
   const { pathname } = url;
@@ -196,15 +199,59 @@ async function handle(
     if (typeof auth !== "string") {
       return auth;
     }
-    request.resume();
+    if (!paymentSagaService) {
+      request.resume();
+      return {
+        status: 501,
+        route: "/api/orders/{id}/pay",
+        userId: auth,
+        body: {
+          error: "not_implemented",
+          message: "order payment service is not configured",
+        },
+      };
+    }
+
+    const idempotencyKey = readHeader(request, "idempotency-key");
+    if (!idempotencyKey) {
+      request.resume();
+      return {
+        status: 400,
+        route: "/api/orders/{id}/pay",
+        userId: auth,
+        body: {
+          error: "missing_idempotency_key",
+          message: "Idempotency-Key header is required",
+        },
+      };
+    }
+
+    const bodyRes = await readJsonBody(request);
+    if (!bodyRes.ok) {
+      return {
+        status: 400,
+        route: "/api/orders/{id}/pay",
+        userId: auth,
+        body: {
+          error: "invalid_request",
+          message: bodyRes.message,
+        },
+      };
+    }
+
+    const outcome = await paymentSagaService.payOrder({
+      orderId: decodeURIComponent(orderPayMatch[1]),
+      authenticatedUserId: auth,
+      idempotencyKey,
+      rawBody: bodyRes.value,
+    });
+
     return {
-      status: 501,
+      status: outcome.status,
       route: "/api/orders/{id}/pay",
+      headers: outcome.headers,
+      body: outcome.body,
       userId: auth,
-      body: {
-        error: "not_implemented",
-        message: "order payment is not implemented yet",
-      },
     };
   }
 
@@ -304,9 +351,22 @@ export function createAppServer(deps: AppDependencies): Server {
         })
       : undefined);
 
+  const paymentSagaService =
+    deps.paymentSagaService ??
+    (deps.orderRepository && deps.inventoryClient && deps.paymentClient
+      ? new PaymentSagaService({
+          orderRepository: deps.orderRepository,
+          inventoryClient: deps.inventoryClient,
+          paymentClient: deps.paymentClient,
+          logger: deps.logger,
+          evaluationMode,
+          holdTtlSeconds,
+        })
+      : undefined);
+
   return createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
-    void handle(request, url, deps, reservationService, evaluationMode)
+    void handle(request, url, deps, reservationService, paymentSagaService, evaluationMode)
       .then((result) => {
         const logFields: Record<string, unknown> = {
           method: request.method ?? "UNKNOWN",

@@ -696,19 +696,50 @@ export class OrderRepository {
 
   async confirmOrder(
     orderId: string,
-    options: { paymentChargeId?: string; now?: Date } = {},
-    queryable: Queryable = this.db,
+    options: {
+      paymentChargeId?: string;
+      now?: Date;
+      withinTransaction?: (client: Queryable, confirmedOrder: OrderRecord) => Promise<void>;
+    } = {},
+    queryable?: Queryable,
   ): Promise<TransitionOrderOutcome> {
-    return this.transitionStatus(
-      orderId,
-      "PAYING",
-      {
-        to: "CONFIRMED",
-        paymentChargeId: options.paymentChargeId,
-        now: options.now,
-      },
-      queryable,
-    );
+    if (!options.withinTransaction) {
+      return this.transitionStatus(
+        orderId,
+        "PAYING",
+        {
+          to: "CONFIRMED",
+          paymentChargeId: options.paymentChargeId,
+          now: options.now,
+        },
+        queryable ?? this.db,
+      );
+    }
+
+    const client = await this.db.connect();
+    try {
+      await client.query("BEGIN");
+      const outcome = await this.transitionStatus(
+        orderId,
+        "PAYING",
+        {
+          to: "CONFIRMED",
+          paymentChargeId: options.paymentChargeId,
+          now: options.now,
+        },
+        client,
+      );
+      if (outcome.applied) {
+        await options.withinTransaction(client, outcome.order);
+      }
+      await client.query("COMMIT");
+      return outcome;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async markAwaitingRefund(

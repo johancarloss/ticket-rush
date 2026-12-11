@@ -77,7 +77,7 @@ Os clientes [`InventoryClient`](../../services/checkout/src/clients/inventory.ts
 | `GET /api/orders` | `200 {"orders":[...]}` com os pedidos do comprador autenticado (`X-User-Id`), aplicando expiração sem timer; `401` sem cabeçalho |
 | `GET /api/orders/{id}` | `200` com o pedido; `403` se pertencer a outro comprador (fora de `EVALUATION_MODE`); `404` se não existir |
 | `POST /api/orders` | `201` criando pedido em `RESERVED` (ou `200` com `Idempotent-Replayed: true`); `409` (`seat_unavailable` ou `idempotency_key_reused`); `422` (`seat_limit`, máximo de 4 assentos por comprador no evento) |
-| `POST /api/orders/{id}/pay` | `501 not_implemented` até a issue #35 |
+| `POST /api/orders/{id}/pay` | `200` (`CONFIRMED`); `202` (`PAYING` em processamento ou `AWAITING_REFUND`); `402` (`payment_declined`, já com os assentos liberados); `403` (outro comprador); `409` (`order_expired`, `order_cancelled` ou `order_already_paid`) |
 | `GET /internal/evaluation/orders?event_id=` | `200 {"orders":[...]}` no formato de `EVALUATION.md` somente com `EVALUATION_MODE=true`; `404` fora dele |
 | `POST /internal/evaluation/reset` | `204` (`TRUNCATE` em `checkout.order_seats` e `checkout.orders`) somente com `EVALUATION_MODE=true`; `404` fora dele |
 
@@ -97,6 +97,7 @@ Como todas as rotas públicas do Checkout compartilham o router único `traefik.
 | `INVENTORY_URL` | `CHECKOUT_INVENTORY_URL` (`http://inventory:8080`) | Endereço base do Inventário (substituível por mock nos testes) |
 | `PAYMENT_URL` | `CHECKOUT_PAYMENT_URL` (`http://payment:8080`) | Endereço base do Pagamento (substituível por mock nos testes) |
 | `HTTP_CLIENT_TIMEOUT_MS` | Padrão `5000` | Timeout em milissegundos das chamadas HTTP de saída |
+| `HOLD_TTL_SECONDS` | Padrão `300` (`20` quando `EVALUATION_MODE=true`) | Tempo de reserva calculado no `hold_until` |
 | `EVALUATION_MODE` | `${EVALUATION_MODE:-false}` | Habilita as rotas internas `/internal/evaluation/*` e regras do ADR-011 |
 | `OTEL_SERVICE_NAME` | `checkout` | Nome do serviço para instrumentação na issue #39 |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4318` | Coletor OTLP usado a partir da issue #39 |
