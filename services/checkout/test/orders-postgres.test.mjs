@@ -58,6 +58,9 @@ test(
       assert.equal(winners.length, 1);
       assert.equal(losers.length, 9);
       assert.equal(winners[0].order.status, "PAYING");
+      const metrics = await repo.readMetrics();
+      assert.ok(metrics.counts.get("PAYING") >= 1);
+      assert.ok(metrics.oldestRefundAgeSeconds >= 0);
 
       await repo.withPaymentLock(created.orderId, async () => {
         let secondLockAcquired = false;

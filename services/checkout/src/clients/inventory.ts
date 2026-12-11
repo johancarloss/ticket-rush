@@ -1,3 +1,4 @@
+import { measureSagaStep } from "../metrics.js";
 import { readBaseUrl } from "../config.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { requestJson } from "./http.js";
@@ -67,7 +68,7 @@ export class InventoryClient {
   }
 
   async holdSeats(payload: BuyerSeatPayload, headers?: Record<string, string>): Promise<HoldResult> {
-    return requestJson<HoldResult>({
+    return measureSagaStep("hold", () => requestJson<HoldResult>({
       service: "inventory",
       method: "POST",
       url: `${this.baseUrl}/internal/holds`,
@@ -75,11 +76,11 @@ export class InventoryClient {
       breaker: this.breaker,
       headers,
       body: payload,
-    });
+    }));
   }
 
   async renewHold(payload: BuyerSeatPayload, headers?: Record<string, string>): Promise<HoldResult> {
-    return requestJson<HoldResult>({
+    return measureSagaStep("renew_hold", () => requestJson<HoldResult>({
       service: "inventory",
       method: "POST",
       url: `${this.baseUrl}/internal/holds/renew`,
@@ -87,11 +88,11 @@ export class InventoryClient {
       breaker: this.breaker,
       headers,
       body: payload,
-    });
+    }));
   }
 
   async sellSeats(payload: BuyerSeatPayload, headers?: Record<string, string>): Promise<SoldSeatList> {
-    return requestJson<SoldSeatList>({
+    return measureSagaStep("sell", () => requestJson<SoldSeatList>({
       service: "inventory",
       method: "POST",
       url: `${this.baseUrl}/internal/holds/sell`,
@@ -99,11 +100,11 @@ export class InventoryClient {
       breaker: this.breaker,
       headers,
       body: payload,
-    });
+    }));
   }
 
   async releaseSeats(payload: BuyerSeatPayload, headers?: Record<string, string>): Promise<ReleasedSeatList> {
-    return requestJson<ReleasedSeatList>({
+    return measureSagaStep("release", () => requestJson<ReleasedSeatList>({
       service: "inventory",
       method: "POST",
       url: `${this.baseUrl}/internal/holds/release`,
@@ -111,6 +112,6 @@ export class InventoryClient {
       breaker: this.breaker,
       headers,
       body: payload,
-    });
+    }));
   }
 }

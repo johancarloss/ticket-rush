@@ -45,7 +45,7 @@ Ficam em [`infra/grafana/dashboards/`](../../infra/grafana/dashboards/), como JS
 
 Os números grandes no topo dos painéis contam o intervalo escolhido no Grafana (`$__range`); os gráficos mostram a taxa por segundo na janela de 1 minuto.
 
-Pedidos por estado e o alerta de pedido aguardando estorno há mais de 10 minutos (ADR-001) dependem das métricas do Checkout (#39), que ainda não existe; o painel Pós-compra deixa isso escrito no lugar.
+O Checkout expõe a contagem por estado e a idade do pedido mais antigo aguardando estorno. As consultas para esses indicadores estão em [Checkout](../services/CHECKOUT.md#observabilidade).
 
 ## Alertas
 

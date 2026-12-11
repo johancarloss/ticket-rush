@@ -18,7 +18,7 @@ Padrões da seção 5 do enunciado aplicados no Ticket Rush, com o problema que 
 | Segurança | API Gateway | Ponto único de entrada que autentica e limita antes de chegar nos serviços | [ADR-002](adr/0002-TRAEFIK-GUARD.md) | Implementado (Traefik + Guard com duas réplicas) |
 | Segurança | OAuth 2.0, OpenID Connect e JWT | Saber quem é o comprador sem que todo serviço possa criar tokens | [ADR-007](adr/0007-KEYCLOAK.md) | Implementado (Keycloak + Guard) |
 | Segurança | DevSecOps | Vulnerabilidades no código, nas dependências e nas imagens só aparecem depois do deploy; cada PR passa por CodeQL, `govulncheck`/`npm audit`, Trivy na imagem e gera o SBOM | [CI.md](infra/CI.md#devsecops) | Implementado no CI |
-| Segurança | Observabilidade | Saber onde a compra ficou lenta ou falhou atravessando vários serviços | [ADR-010](adr/0010-OBSERVABILIDADE.md), [OBSERVABILIDADE.md](infra/OBSERVABILIDADE.md) | Métricas e traces em Guard, Inventário, Pagamento, Notificação e Estatísticas; painéis e alerta de estorno pendentes (#47) |
+| Segurança | Observabilidade | Saber onde a compra ficou lenta ou falhou atravessando vários serviços | [ADR-010](adr/0010-OBSERVABILIDADE.md), [OBSERVABILIDADE.md](infra/OBSERVABILIDADE.md) | Métricas e traces em Guard, Inventário, Checkout, Pagamento, Notificação e Estatísticas |
 | Deployment | Blue-Green e Canary | Publicar versões novas durante a venda sem derrubar o sistema e testando a versão nova com uma parte do tráfego primeiro; dois slots por serviço e divisão por peso no Traefik | [ADR-009](adr/0009-DEPLOY-BLUE-GREEN-CANARY.md), [DEPLOY.md](infra/DEPLOY.md) | Implementado; testado nas Estatísticas com tráfego contínuo |
 
 ## Conceitos usados como justificativa

@@ -1,3 +1,5 @@
+import { measureSagaStep } from "./metrics.js";
+import { traceOperation } from "./trace-context.js";
 import { UpstreamHttpError } from "./clients/http.js";
 import type { InventoryClient } from "./clients/inventory.js";
 import type { PaymentClient, PaymentSimulationMode } from "./clients/payment.js";
@@ -511,16 +513,18 @@ export class PaymentSagaService {
     }
 
     const eventName = await this.resolveEventName(order, ctx?.forwardHeaders);
-    const confirmed = await this.orderRepository.confirmOrder(order.orderId, {
-      paymentChargeId: chargeId,
-      withinTransaction: async (tx, confirmedOrder) => {
-        const event = buildTicketIssuedEvent(confirmedOrder, {
-          eventName,
-          traceparent: ctx?.traceparent,
-        });
-        await this.writeOutboxEvent(tx, event);
-      },
-    }, client);
+    const confirmed = await measureSagaStep("confirm", () => traceOperation("checkout confirm", () =>
+      this.orderRepository.confirmOrder(order.orderId, {
+        paymentChargeId: chargeId,
+        withinTransaction: async (tx, confirmedOrder) => {
+          const event = buildTicketIssuedEvent(confirmedOrder, {
+            eventName,
+            traceparent: ctx?.traceparent,
+          });
+          await this.writeOutboxEvent(tx, event);
+        },
+      }, client),
+    ));
     if (confirmed.applied) {
       this.outboxPublisher?.nudge();
     }

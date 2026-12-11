@@ -1,3 +1,5 @@
+import type { Span } from "@opentelemetry/api";
+import { injectTrace, traceUpstream } from "../trace-context.js";
 import type { CircuitBreaker } from "./circuit-breaker.js";
 
 export class UpstreamHttpError extends Error {
@@ -28,16 +30,17 @@ export interface JsonRequestOptions {
 
 export function requestJson<T>(options: JsonRequestOptions): Promise<T> {
   return options.breaker.execute(
-    () => fetchJson<T>(options),
+    () => traceUpstream(options.service, options.method, (span) => fetchJson<T>(options, span)),
     (error) => !(error instanceof UpstreamHttpError) || error.status >= 500,
   );
 }
 
-async function fetchJson<T>(options: JsonRequestOptions): Promise<T> {
+async function fetchJson<T>(options: JsonRequestOptions, span: Span): Promise<T> {
   const headers: Record<string, string> = {
     accept: "application/json",
     ...options.headers,
   };
+  injectTrace(headers);
 
   let payload: string | undefined;
   if (options.body !== undefined) {
@@ -52,6 +55,7 @@ async function fetchJson<T>(options: JsonRequestOptions): Promise<T> {
     signal: AbortSignal.timeout(options.timeoutMs),
   });
 
+  span.setAttribute("http.response.status_code", response.status);
   const text = await response.text();
   let parsed: unknown = undefined;
   if (text.length > 0) {

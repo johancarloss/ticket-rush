@@ -1,3 +1,4 @@
+import { measureSagaStep } from "../metrics.js";
 import { readBaseUrl } from "../config.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { requestJson } from "./http.js";
@@ -56,7 +57,7 @@ export class PaymentClient {
     payload: ChargeRequest,
     headers?: Record<string, string>,
   ): Promise<Charge> {
-    return requestJson<Charge>({
+    return measureSagaStep("charge", () => requestJson<Charge>({
       service: "payment",
       method: "POST",
       url: `${this.baseUrl}/charges`,
@@ -67,19 +68,19 @@ export class PaymentClient {
         "Idempotency-Key": idempotencyKey,
       },
       body: payload,
-    });
+    }));
   }
 
   async listChargesByOrder(orderId: string, headers?: Record<string, string>): Promise<ChargeList> {
     const query = new URLSearchParams({ order_id: orderId });
-    return requestJson<ChargeList>({
+    return measureSagaStep("lookup_charge", () => requestJson<ChargeList>({
       service: "payment",
       method: "GET",
       url: `${this.baseUrl}/charges?${query.toString()}`,
       timeoutMs: this.timeoutMs,
       breaker: this.breaker,
       headers,
-    });
+    }));
   }
 
   async createRefund(
@@ -87,7 +88,7 @@ export class PaymentClient {
     chargeId: string,
     headers?: Record<string, string>,
   ): Promise<Refund> {
-    return requestJson<Refund>({
+    return measureSagaStep("refund", () => requestJson<Refund>({
       service: "payment",
       method: "POST",
       url: `${this.baseUrl}/refunds`,
@@ -98,6 +99,6 @@ export class PaymentClient {
         "Idempotency-Key": idempotencyKey,
       },
       body: { charge_id: chargeId },
-    });
+    }));
   }
 }
