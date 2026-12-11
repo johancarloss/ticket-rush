@@ -7,6 +7,8 @@ export interface CheckoutConfig {
   httpClientTimeoutMs: number;
   holdTtlSeconds: number;
   outboxPollIntervalMs: number;
+  recoveryPollIntervalMs: number;
+  recoveryPayingAgeSeconds: number;
   evaluationMode: boolean;
 }
 
@@ -55,6 +57,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     throw new Error("OUTBOX_POLL_INTERVAL_MS must be an integer between 20 and 60000");
   }
 
+  const recoveryPollIntervalMs = Number(env.RECOVERY_POLL_INTERVAL_MS ?? "2000");
+  if (!Number.isInteger(recoveryPollIntervalMs) || recoveryPollIntervalMs < 20 || recoveryPollIntervalMs > 60000) {
+    throw new Error("RECOVERY_POLL_INTERVAL_MS must be an integer between 20 and 60000");
+  }
+  const defaultRecoveryAge = Math.max(10, Math.ceil(timeoutMs * 2 / 1000));
+  const recoveryPayingAgeSeconds = Number(env.RECOVERY_PAYING_AGE_SECONDS ?? defaultRecoveryAge);
+  if (!Number.isInteger(recoveryPayingAgeSeconds) || recoveryPayingAgeSeconds < 1 || recoveryPayingAgeSeconds > 3600) {
+    throw new Error("RECOVERY_PAYING_AGE_SECONDS must be an integer between 1 and 3600");
+  }
+
   return {
     port: readPort(env.PORT),
     databaseUrl,
@@ -64,6 +76,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CheckoutConfig
     httpClientTimeoutMs: timeoutMs,
     holdTtlSeconds,
     outboxPollIntervalMs,
+    recoveryPollIntervalMs,
+    recoveryPayingAgeSeconds,
     evaluationMode,
   };
 }

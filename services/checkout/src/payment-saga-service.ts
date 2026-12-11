@@ -161,6 +161,14 @@ function resolveExistingStateOutcome(
   };
 }
 
+function seatPayload(order: OrderRecord) {
+  return {
+    event_id: order.eventId,
+    buyer_id: order.userId,
+    seat_ids: order.seats.map((seat) => seat.seatId),
+  };
+}
+
 export class PaymentSagaService {
   private readonly orderRepository: OrderRepository;
   private readonly inventoryClient: InventoryClient;
@@ -265,12 +273,32 @@ export class PaymentSagaService {
       return resolveExistingStateOutcome(existing, idempotencyKey, now);
     }
 
+    const result = await this.orderRepository.withPaymentLock(existing.orderId, (client) =>
+      this.runPayment(ctx, idempotencyKey, parsed, client),
+    );
+    if (result) {
+      return result;
+    }
+    const current = await this.orderRepository.findById(existing.orderId);
+    if (current && current.status !== "RESERVED") {
+      return resolveExistingStateOutcome(current, idempotencyKey, new Date());
+    }
+    return { status: 202, body: { ...toPublicOrderDto(current ?? existing) } };
+  }
+
+  private async runPayment(
+    ctx: PayOrderRequestContext,
+    idempotencyKey: string,
+    parsed: ParsedPayBody,
+    client: Queryable,
+  ): Promise<HttpOutcome> {
+    const now = new Date();
     const renewedHoldUntil = new Date(now.getTime() + this.holdTtlSeconds * 1000);
     const transition = await this.orderRepository.startPaying(ctx.orderId, {
       payIdempotencyKey: idempotencyKey,
       renewHoldUntil: renewedHoldUntil,
       now,
-    });
+    }, client);
 
     if (!transition.applied) {
       if (transition.reason === "not_found" || !transition.current) {
@@ -284,7 +312,7 @@ export class PaymentSagaService {
       }
       if (transition.reason === "expired") {
         await this.orderRepository
-          .cancelOrder(ctx.orderId, "RESERVED", "expired", { now })
+          .cancelOrder(ctx.orderId, "RESERVED", "expired", { now }, client)
           .catch(() => undefined);
         return {
           status: 409,
@@ -298,21 +326,14 @@ export class PaymentSagaService {
     }
 
     const payingOrder = transition.order;
-    const seatIds = payingOrder.seats.map((seat) => seat.seatId);
-    const seatPayload = {
-      event_id: payingOrder.eventId,
-      buyer_id: payingOrder.userId,
-      seat_ids: seatIds,
-    };
-
     // 1. Renew hold in Inventory so seats cannot expire during payment.
     try {
-      await this.inventoryClient.renewHold(seatPayload, ctx.forwardHeaders);
+      await this.inventoryClient.renewHold(seatPayload(payingOrder), ctx.forwardHeaders);
     } catch (error) {
       if (error instanceof UpstreamHttpError && error.status === 409) {
         // Hold expired or was lost before charging any money: safe to cancel without refund.
         await this.orderRepository
-          .cancelOrder(payingOrder.orderId, "PAYING", "expired")
+          .cancelOrder(payingOrder.orderId, "PAYING", "expired", {}, client)
           .catch(() => undefined);
         return {
           status: 409,
@@ -367,18 +388,21 @@ export class PaymentSagaService {
     // 3. Payment declined -> compensate by releasing seats in Inventory -> CANCELLED (402).
     if (charge.status === "declined") {
       try {
-        await this.inventoryClient.releaseSeats(seatPayload, ctx.forwardHeaders);
+        await this.releaseSeats(payingOrder, ctx.forwardHeaders);
       } catch (error) {
         this.logger.error("inventory releaseSeats compensation failed after declined payment", {
           order_id: payingOrder.orderId,
           error: error instanceof Error ? error.message : String(error),
         });
+        return { status: 202, body: { ...toPublicOrderDto(payingOrder) } };
       }
 
       await this.orderRepository.cancelOrder(
         payingOrder.orderId,
         "PAYING",
         "payment_declined",
+        {},
+        client,
       );
 
       return {
@@ -390,46 +414,116 @@ export class PaymentSagaService {
       };
     }
 
-    // 4. Payment approved -> sell seats in Inventory -> CONFIRMED (200) or AWAITING_REFUND (202).
+    const finalOrder = await this.sellAndConfirm(payingOrder, charge.id, client, ctx);
+    return {
+      status: finalOrder.status === "CONFIRMED" ? 200 : 202,
+      body: { ...toPublicOrderDto(finalOrder) },
+    };
+  }
+
+  async recoverOrder(
+    orderId: string,
+    status: "PAYING" | "AWAITING_REFUND",
+    cutoff: Date,
+  ): Promise<void> {
+    await this.orderRepository.withPaymentLock(orderId, async (client) => {
+      const order = await this.orderRepository.findById(orderId, client);
+      if (!order || order.status !== status || order.updatedAt > cutoff) {
+        return;
+      }
+
+      if (status === "AWAITING_REFUND") {
+        if (!order.paymentChargeId) {
+          throw new Error("order is missing its payment charge ID");
+        }
+        try {
+          await this.paymentClient.createRefund(`refund-${orderId}`, order.paymentChargeId);
+        } catch (error) {
+          if (!(error instanceof UpstreamHttpError && error.errorCode === "charge_already_refunded")) {
+            throw error;
+          }
+        }
+        await this.releaseSeats(order);
+        await this.orderRepository.cancelOrder(orderId, status, "sale_failed", {}, client);
+        return;
+      }
+
+      const { items } = await this.paymentClient.listChargesByOrder(orderId);
+      const approved = items.find((charge) => charge.status === "approved");
+      if (approved) {
+        await this.sellAndConfirm(order, approved.id, client);
+        return;
+      }
+
+      await this.releaseSeats(order);
+      const reason = items.some((charge) => charge.status === "declined") ? "payment_declined" : "expired";
+      await this.orderRepository.cancelOrder(orderId, status, reason, {}, client);
+    });
+  }
+
+  private async releaseSeats(order: OrderRecord, headers?: Record<string, string>): Promise<void> {
+    const payload = seatPayload(order);
+    while (payload.seat_ids.length > 0) {
+      try {
+        await this.inventoryClient.releaseSeats(payload, headers);
+        return;
+      } catch (error) {
+        if (!(error instanceof UpstreamHttpError && error.errorCode === "seat_already_sold")) {
+          throw error;
+        }
+        // Inventory rejects the whole release if any requested seat was sold.
+        const sold = (error.body as { seat_ids?: unknown })?.seat_ids;
+        const remaining = Array.isArray(sold)
+          ? payload.seat_ids.filter((seatId) => !sold.includes(seatId))
+          : payload.seat_ids;
+        if (remaining.length === payload.seat_ids.length) {
+          throw error;
+        }
+        payload.seat_ids = remaining;
+      }
+    }
+  }
+
+  private async sellAndConfirm(
+    order: OrderRecord,
+    chargeId: string,
+    client: Queryable,
+    ctx?: PayOrderRequestContext,
+  ): Promise<OrderRecord> {
     try {
-      await this.inventoryClient.sellSeats(seatPayload, ctx.forwardHeaders);
+      await this.inventoryClient.sellSeats(seatPayload(order), ctx?.forwardHeaders);
     } catch (error) {
-      this.logger.error("inventory sellSeats failed after approved charge; marking AWAITING_REFUND", {
-        order_id: payingOrder.orderId,
-        charge_id: charge.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      const awaiting = await this.orderRepository.markAwaitingRefund(payingOrder.orderId, {
-        paymentChargeId: charge.id,
-      });
-      const orderView = awaiting.applied ? awaiting.order : payingOrder;
-      return {
-        status: 202,
-        body: toPublicOrderDto(orderView) as unknown as Record<string, unknown>,
-      };
+      // A lost response may hide a successful sale. Recovery replays the idempotent sell.
+      if (!(error instanceof UpstreamHttpError && error.status === 409)) {
+        if (!ctx) {
+          throw error;
+        }
+        this.logger.error("inventory sale outcome unknown; leaving order in PAYING", {
+          order_id: order.orderId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return order;
+      }
+      const awaiting = await this.orderRepository.markAwaitingRefund(
+        order.orderId, { paymentChargeId: chargeId }, client,
+      );
+      return awaiting.applied ? awaiting.order : order;
     }
 
-    const eventName = await this.resolveEventName(payingOrder, ctx.forwardHeaders);
-
-    const confirmed = await this.orderRepository.confirmOrder(payingOrder.orderId, {
-      paymentChargeId: charge.id,
-      withinTransaction: async (client, confirmedOrder) => {
-        const ticketEvent = buildTicketIssuedEvent(confirmedOrder, {
+    const eventName = await this.resolveEventName(order, ctx?.forwardHeaders);
+    const confirmed = await this.orderRepository.confirmOrder(order.orderId, {
+      paymentChargeId: chargeId,
+      withinTransaction: async (tx, confirmedOrder) => {
+        const event = buildTicketIssuedEvent(confirmedOrder, {
           eventName,
-          traceparent: ctx.traceparent,
+          traceparent: ctx?.traceparent,
         });
-        await this.writeOutboxEvent(client, ticketEvent);
+        await this.writeOutboxEvent(tx, event);
       },
-    });
-
+    }, client);
     if (confirmed.applied) {
       this.outboxPublisher?.nudge();
     }
-
-    const finalOrder = confirmed.applied ? confirmed.order : payingOrder;
-    return {
-      status: 200,
-      body: toPublicOrderDto(finalOrder) as unknown as Record<string, unknown>,
-    };
+    return confirmed.applied ? confirmed.order : order;
   }
 }

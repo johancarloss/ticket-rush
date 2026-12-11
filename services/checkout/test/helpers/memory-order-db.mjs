@@ -11,6 +11,7 @@ export class SerializedMemoryOrderDb {
     this.seats = new Map();
     this.outbox = new Map();
     this.lockChain = Promise.resolve();
+    this.paymentLocks = new Set();
   }
 
   snapshot() {
@@ -61,9 +62,27 @@ export class SerializedMemoryOrderDb {
   async connect() {
     let releaseTx = null;
     let txSnapshot = null;
+    const paymentLocks = new Set();
     return {
       query: async (text, values = []) => {
         const normalized = text.replace(/\s+/g, " ").trim();
+        if (normalized.startsWith("SELECT pg_try_advisory_lock")) {
+          const [orderId] = values;
+          const locked = !this.paymentLocks.has(orderId);
+          if (locked) {
+            this.paymentLocks.add(orderId);
+            paymentLocks.add(orderId);
+          }
+          return { rows: [{ locked }], rowCount: 1 };
+        }
+        if (normalized.startsWith("SELECT pg_advisory_unlock")) {
+          const [orderId] = values;
+          const unlocked = paymentLocks.delete(orderId);
+          if (unlocked) {
+            this.paymentLocks.delete(orderId);
+          }
+          return { rows: [{ unlocked }], rowCount: 1 };
+        }
         if (normalized === "BEGIN") {
           if (!releaseTx) {
             releaseTx = await this.acquireLock();
@@ -98,6 +117,9 @@ export class SerializedMemoryOrderDb {
         return this.query(text, values);
       },
       release: () => {
+        for (const orderId of paymentLocks) {
+          this.paymentLocks.delete(orderId);
+        }
         if (releaseTx) {
           const rel = releaseTx;
           releaseTx = null;
@@ -323,6 +345,16 @@ export class SerializedMemoryOrderDb {
         }
       }
       rows.sort((a, b) => Number(a.order_id) - Number(b.order_id) || a.position - b.position);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (normalized.startsWith("SELECT order_id FROM checkout.orders WHERE status = $1 AND updated_at <= $2")) {
+      const [status, cutoff, after, limit] = values;
+      const rows = [...this.orders.values()]
+        .filter((row) => row.status === status && row.updated_at <= cutoff && Number(row.order_id) > Number(after))
+        .sort((a, b) => Number(a.order_id) - Number(b.order_id))
+        .slice(0, limit)
+        .map(({ order_id }) => ({ order_id }));
       return { rows, rowCount: rows.length };
     }
 

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Pool } from "pg";
 import { runMigrations } from "../dist/migrate.js";
 import { OrderRepository } from "../dist/orders-repository.js";
+import { buildTicketIssuedEvent, insertOutboxTicketIssued } from "../dist/outbox.js";
 
 const requiresDatabase = {
   skip: !process.env.DATABASE_URL && "DATABASE_URL is not set; requires Compose PostgreSQL",
@@ -58,11 +59,29 @@ test(
       assert.equal(losers.length, 9);
       assert.equal(winners[0].order.status, "PAYING");
 
-      const confirmed = await repo.confirmOrder(created.orderId, {
-        paymentChargeId: "charge-uuid-1",
+      await repo.withPaymentLock(created.orderId, async () => {
+        let secondLockAcquired = false;
+        const secondRepo = new OrderRepository(pool);
+        await secondRepo.withPaymentLock(created.orderId, async () => { secondLockAcquired = true; });
+        assert.equal(secondLockAcquired, false);
+      });
+      assert.equal(await repo.withPaymentLock(created.orderId, async () => true), true);
+
+      const confirmed = await repo.withPaymentLock(created.orderId, async (client) => {
+        await assert.rejects(repo.confirmOrder(created.orderId, {
+          withinTransaction: async () => { throw new Error("outbox write failed"); },
+        }, client), /outbox write failed/);
+        assert.equal((await repo.findById(created.orderId, client)).status, "PAYING");
+        return repo.confirmOrder(created.orderId, {
+          paymentChargeId: "charge-uuid-1",
+          withinTransaction: (tx, order) => insertOutboxTicketIssued(tx, buildTicketIssuedEvent(order)),
+        }, client);
       });
       assert.equal(confirmed.applied, true);
       assert.equal(confirmed.order.status, "CONFIRMED");
+      const { rows: events } = await pool.query("SELECT payload FROM checkout.outbox WHERE order_id = $1", [created.orderId]);
+      assert.equal(events.length, 1);
+      assert.equal(JSON.parse(events[0].payload).order_id, created.orderId);
 
       const secondConfirm = await repo.confirmOrder(created.orderId);
       assert.equal(secondConfirm.applied, false);

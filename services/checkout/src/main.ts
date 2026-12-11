@@ -8,6 +8,8 @@ import { createLogger } from "./logger.js";
 import { runMigrations } from "./migrate.js";
 import { OrderRepository } from "./orders-repository.js";
 import { OutboxPublisher } from "./outbox.js";
+import { PaymentSagaService } from "./payment-saga-service.js";
+import { RecoveryWorker } from "./recovery-worker.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -46,7 +48,8 @@ async function start(): Promise<void> {
   });
 
   let server: ReturnType<typeof createAppServer>;
-  let outboxPublisher: OutboxPublisher | undefined;
+  let outboxPublisher: OutboxPublisher;
+  let recoveryWorker: RecoveryWorker;
 
   try {
     await pool.query("SELECT 1");
@@ -67,12 +70,27 @@ async function start(): Promise<void> {
       pollIntervalMs: config.outboxPollIntervalMs,
     });
 
-    server = createAppServer({
+    const paymentSagaService = new PaymentSagaService({
       logger,
       orderRepository,
       inventoryClient,
       paymentClient,
       outboxPublisher,
+      evaluationMode: config.evaluationMode,
+      holdTtlSeconds: config.holdTtlSeconds,
+    });
+    recoveryWorker = new RecoveryWorker(
+      orderRepository,
+      paymentSagaService,
+      logger,
+      config.recoveryPollIntervalMs,
+      config.recoveryPayingAgeSeconds * 1000,
+    );
+    server = createAppServer({
+      logger,
+      orderRepository,
+      inventoryClient,
+      paymentSagaService,
       evaluationMode: config.evaluationMode,
       holdTtlSeconds: config.holdTtlSeconds,
     });
@@ -96,6 +114,7 @@ async function start(): Promise<void> {
   }
 
   outboxPublisher.start();
+  recoveryWorker.start();
 
   logger.info("checkout listening", {
     port: config.port,
@@ -120,8 +139,8 @@ async function start(): Promise<void> {
       timeout.unref();
 
       try {
-        await closeServer(server);
-        await outboxPublisher?.stop();
+        await Promise.all([closeServer(server), recoveryWorker.stop()]);
+        await outboxPublisher.stop();
         const closeRedis =
           redis.status === "ready" ? redis.quit() : Promise.resolve(redis.disconnect());
         await Promise.all([pool.end(), closeRedis]);
