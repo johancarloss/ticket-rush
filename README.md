@@ -6,6 +6,8 @@ Sistema de venda de ingressos com reserva de assentos para aberturas de venda de
 
 A proposta enviada no Projeto 01 está em [`docs/PROPOSTA.md`](docs/PROPOSTA.md).
 
+A apresentação final do Projeto 03 (11/12/2026) está em [`docs/apresentacoes/projeto-03.pdf`](docs/apresentacoes/projeto-03.pdf).
+
 ## Status
 
 | Entrega | Data | Situação |
@@ -113,6 +115,7 @@ TypeScript (Node.js) e Go, PostgreSQL, Redis, Traefik, Keycloak, Docker Compose,
 | Documento | Conteúdo |
 |---|---|
 | [docs/PROPOSTA.md](docs/PROPOSTA.md) | Proposta do Projeto 01 |
+| [docs/apresentacoes/projeto-03.pdf](docs/apresentacoes/projeto-03.pdf) | Apresentação final do Projeto 03 (11/12/2026) |
 | [docs/architecture/](docs/architecture/) | Diagramas C4 e [evolução da arquitetura](docs/architecture/EVOLUCAO.md) |
 | [docs/infra/](docs/infra/COMO-EXECUTAR.md) | Como executar, como funciona cada peça de infraestrutura e o [CI](docs/infra/CI.md) |
 | [docs/adr/](docs/adr/README.md) | Decisões de arquitetura |
