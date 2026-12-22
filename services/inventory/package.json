@@ -15,7 +15,7 @@
     "@opentelemetry/api": "1.10.0",
     "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
     "@opentelemetry/instrumentation-http": "0.301.2",
-    "@opentelemetry/instrumentation-ioredis": "0.73.0",
+    "@opentelemetry/instrumentation-ioredis": "0.74.1",
     "@opentelemetry/instrumentation-pg": "0.78.0",
     "@opentelemetry/sdk-node": "0.301.2",
     "ioredis": "6.1.0",
